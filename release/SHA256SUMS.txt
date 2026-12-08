@@ -1,3 +1,3 @@
-4cf5f241908253ece70651d3a57e30ef02897a3a3e92dc3d6c39ca542cf1d95f  ZukaTune-v2.3.5-arm64-v8a-release.apk
-15baaf468e16349f79250cdcd8c0f819e8e35af4fd046f35c47bd373e5b1be86  ZukaTune-v2.3.5-armeabi-v7a-release.apk
-1e444a76f346dcbeec003d5ff46e3520ffeb259bc3897d0b507161b17f87a31a  ZukaTune-v2.3.5-universal-release.apk
+9e70ef5d5c8f5c79adf9632e5f9f6d24e138d2603a1a84f15cefe55d38dd2a28  ZukaTune-v3.0-arm64-v8a-release.apk
+9bbeb449e33173fdf200840aa9577ba19e31c1184932599905d0cd9a924c09a2  ZukaTune-v3.0-armeabi-v7a-release.apk
+44d808b03449c56074d347351f001ce2ae7162acdcfca90f4bc65172a80661e3  ZukaTune-v3.0-universal-release.apk

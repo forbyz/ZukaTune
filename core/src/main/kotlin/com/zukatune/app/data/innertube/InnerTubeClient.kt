@@ -5,9 +5,14 @@ import com.zukatune.app.data.auth.SapisidAuth
 import com.zukatune.app.data.network.NetworkClient
 import com.zukatune.app.data.network.awaitResponse
 import com.zukatune.app.model.AccountInfo
+import com.zukatune.app.model.AlbumTracksResult
 import com.zukatune.app.model.ArtistAlbum
 import com.zukatune.app.model.ArtistPage
+import com.zukatune.app.model.ArtistRef
 import com.zukatune.app.model.ArtistSummary
+import com.zukatune.app.model.CommunityPlaylistItem
+import com.zukatune.app.model.ContentCategory
+import com.zukatune.app.model.HomeFeedData
 import com.zukatune.app.model.NextResult
 import com.zukatune.app.model.PlaybackTrackingUrls
 import com.zukatune.app.model.RelatedContext
@@ -17,7 +22,11 @@ import com.zukatune.app.model.Song
 import com.zukatune.app.model.UnifiedSearchResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
@@ -277,23 +286,35 @@ class InnerTubeClient(
         }
 
         // Tier 3: Filtered searchSongs fallback
-        val fallbackSongs = if (cleanName.isNotBlank()) {
+        val officialHits = mutableListOf<Song>()
+        val mvHits = mutableListOf<Song>()
+        val liveHits = mutableListOf<Song>()
+        if (cleanName.isNotBlank()) {
             val rawHits = searchSongs(cleanName)
-            val filtered = rawHits.filter { song ->
+            val artistMatched = rawHits.filter { song ->
                 song.artist.contains(cleanName, ignoreCase = true) ||
                     song.resolvedArtists().any { it.name.equals(cleanName, ignoreCase = true) }
+            }.ifEmpty { rawHits }
+
+            for (song in artistMatched) {
+                when (VideoContentClassifier.classify(song)) {
+                    ContentCategory.GAME_ANIME_CLIP -> Unit
+                    ContentCategory.MUSIC_VIDEO -> mvHits.add(song.copy(contentCategory = ContentCategory.MUSIC_VIDEO))
+                    ContentCategory.LIVE_PERFORMANCE -> liveHits.add(song.copy(contentCategory = ContentCategory.LIVE_PERFORMANCE))
+                    ContentCategory.OFFICIAL_TRACK -> officialHits.add(song.copy(contentCategory = ContentCategory.OFFICIAL_TRACK))
+                }
             }
-            filtered.ifEmpty { rawHits }
-        } else {
-            emptyList()
         }
 
-        val fallbackThumb = fallbackSongs.firstOrNull()?.thumbnailUrl.orEmpty()
+        val cleanTop = VideoContentClassifier.filterAndDeduplicateOfficialTracks(officialHits, cleanName)
+        val fallbackThumb = (cleanTop.firstOrNull() ?: mvHits.firstOrNull() ?: liveHits.firstOrNull())?.thumbnailUrl.orEmpty()
         ArtistPage(
             browseId = directId,
             name = cleanName.ifBlank { "Artis" },
             thumbnailUrl = fallbackThumb,
-            topSongs = fallbackSongs
+            topSongs = cleanTop,
+            musicVideos = mvHits.distinctBy { it.videoId },
+            livePerformances = liveHits.distinctBy { it.videoId }
         )
     }
 
@@ -306,11 +327,66 @@ class InnerTubeClient(
         } ?: return null
 
         InnerTubeParsers.extractVisitorData(response)?.let { cachedVisitorData = it }
-        return InnerTubeParsers.parseArtistPage(response, fallbackBrowseId = browseId, fallbackName = fallbackName)
+        val basePage = InnerTubeParsers.parseArtistPage(response, fallbackBrowseId = browseId, fallbackName = fallbackName)
+
+        val allSongsBrowseId = basePage.allSongsBrowseId
+        if (allSongsBrowseId.isNullOrBlank() || basePage.topSongs.size >= 15) {
+            return basePage
+        }
+
+        val expandedRaw = runCatching {
+            getBrowseSongsWithParams(browseId = allSongsBrowseId, params = basePage.allSongsParams)
+        }.getOrDefault(emptyList())
+        if (expandedRaw.isEmpty()) {
+            return basePage
+        }
+
+        val officialCatalog = mutableListOf<Song>().apply { addAll(basePage.topSongs) }
+        val extraMvs = LinkedHashMap<String, Song>().apply {
+            basePage.musicVideos.forEach { put(it.videoId, it) }
+        }
+        val extraLives = LinkedHashMap<String, Song>().apply {
+            basePage.livePerformances.forEach { put(it.videoId, it) }
+        }
+
+        for (raw in expandedRaw) {
+            val enriched = enrichExpandedArtistSong(raw, basePage.name, browseId)
+            val category = VideoContentClassifier.classify(enriched)
+            when (category) {
+                ContentCategory.GAME_ANIME_CLIP -> Unit
+                ContentCategory.MUSIC_VIDEO -> extraMvs.putIfAbsent(enriched.videoId, enriched.copy(contentCategory = category))
+                ContentCategory.LIVE_PERFORMANCE -> extraLives.putIfAbsent(enriched.videoId, enriched.copy(contentCategory = category))
+                ContentCategory.OFFICIAL_TRACK -> officialCatalog.add(enriched.copy(contentCategory = category))
+            }
+        }
+
+        return basePage.copy(
+            topSongs = VideoContentClassifier.filterAndDeduplicateOfficialTracks(officialCatalog, basePage.name),
+            musicVideos = extraMvs.values.toList(),
+            livePerformances = extraLives.values.toList()
+        )
+    }
+
+    private fun enrichExpandedArtistSong(song: Song, artistName: String, browseId: String?): Song {
+        val cleanArtist = if (song.artist.isBlank() || song.artist.equals("Unknown Artist", ignoreCase = true)) {
+            artistName
+        } else {
+            song.artist
+        }
+        val cleanBrowse = song.artistBrowseId ?: browseId
+        val cleanList = song.artists.ifEmpty {
+            if (cleanArtist.isNotBlank() && !cleanArtist.equals("Unknown Artist", ignoreCase = true)) {
+                listOf(ArtistRef(cleanArtist, cleanBrowse))
+            } else {
+                emptyList()
+            }
+        }
+        return song.copy(artist = cleanArtist, artistBrowseId = cleanBrowse, artists = cleanList)
     }
 
     private fun ArtistPage.hasContent(): Boolean =
-        topSongs.isNotEmpty() || albums.isNotEmpty() || singles.isNotEmpty() || relatedArtists.isNotEmpty()
+        topSongs.isNotEmpty() || musicVideos.isNotEmpty() || livePerformances.isNotEmpty() ||
+            albums.isNotEmpty() || singles.isNotEmpty() || relatedArtists.isNotEmpty()
 
     suspend fun getHomeQuickPicks(): List<Song> = withContext(Dispatchers.IO) {
         val homeSongs = fetchBrowseSongs("FEmusic_home")
@@ -326,6 +402,98 @@ class InnerTubeClient(
             for (s in homeSongs) if (seen.add(s.videoId)) add(s)
             for (s in exploreSongs) if (seen.add(s.videoId)) add(s)
         }
+    }
+
+    suspend fun getHomeFeed(): HomeFeedData = withContext(Dispatchers.IO) {
+        val homeResp = postWebRemix(
+            endpointPath = "browse?prettyPrint=false",
+            allowAnonymousFallback = true
+        ) {
+            put("browseId", "FEmusic_home")
+        }
+        homeResp?.let(InnerTubeParsers::extractVisitorData)?.let { cachedVisitorData = it }
+        val base = homeResp?.let(InnerTubeParsers::parseHomeFeed) ?: HomeFeedData()
+
+        val needsExplore = base.quickPicks.size < 6 ||
+            base.todayRecommendations.size < 4 ||
+            base.albums.size < 4 ||
+            base.communityPlaylists.isEmpty()
+
+        val merged = if (needsExplore) {
+            val exploreResp = postWebRemix(
+                endpointPath = "browse?prettyPrint=false",
+                allowAnonymousFallback = true
+            ) {
+                put("browseId", "FEmusic_explore")
+            }
+            exploreResp?.let(InnerTubeParsers::extractVisitorData)?.let { cachedVisitorData = it }
+            val explore = exploreResp?.let(InnerTubeParsers::parseHomeFeed) ?: HomeFeedData()
+            mergeHomeFeeds(base, explore)
+        } else {
+            base
+        }
+
+        if (merged.communityPlaylists.isEmpty()) {
+            return@withContext merged
+        }
+
+        val withPreviews = enrichCommunityPlaylistPreviews(merged.communityPlaylists)
+        merged.copy(communityPlaylists = withPreviews)
+    }
+
+    private fun mergeHomeFeeds(primary: HomeFeedData, fallback: HomeFeedData): HomeFeedData {
+        fun <T, K> mergeUnique(first: List<T>, second: List<T>, keyFn: (T) -> K): List<T> {
+            val seen = HashSet<K>(first.size + second.size)
+            return buildList {
+                for (item in first) if (seen.add(keyFn(item))) add(item)
+                for (item in second) if (seen.add(keyFn(item))) add(item)
+            }
+        }
+        return HomeFeedData(
+            quickPicks = mergeUnique(primary.quickPicks, fallback.quickPicks) { it.videoId },
+            todayRecommendations = mergeUnique(primary.todayRecommendations, fallback.todayRecommendations) { it.videoId },
+            artists = mergeUnique(primary.artists, fallback.artists) { it.browseId ?: it.name.lowercase() },
+            albums = mergeUnique(primary.albums, fallback.albums) { it.browseId },
+            eps = mergeUnique(primary.eps, fallback.eps) { it.browseId },
+            communityPlaylists = mergeUnique(primary.communityPlaylists, fallback.communityPlaylists) { it.browseId }
+        )
+    }
+
+    private suspend fun enrichCommunityPlaylistPreviews(
+        playlists: List<CommunityPlaylistItem>
+    ): List<CommunityPlaylistItem> = supervisorScope {
+        val semaphore = Semaphore(COMMUNITY_PREVIEW_CONCURRENCY)
+        val targets = playlists.take(MAX_COMMUNITY_PREVIEW_ITEMS)
+        val previewsById = targets.map { item ->
+            async {
+                if (item.previewSongs.isNotEmpty()) {
+                    item.browseId to item.previewSongs
+                } else {
+                    val tracks = semaphore.withPermit {
+                        runCatching { getPlaylistSongs(item.browseId).take(3) }.getOrDefault(emptyList())
+                    }
+                    item.browseId to tracks
+                }
+            }
+        }.awaitAll().toMap()
+
+        playlists.map { item ->
+            val preview = previewsById[item.browseId]
+            if (!preview.isNullOrEmpty()) item.copy(previewSongs = preview) else item
+        }
+    }
+
+    suspend fun getLikedAlbums(): List<ArtistAlbum> = withContext(Dispatchers.IO) {
+        if (sessionProvider()?.takeIf { it.isLoggedIn } == null) return@withContext emptyList()
+        val response = postWebRemix(
+            endpointPath = "browse?prettyPrint=false",
+            allowAnonymousFallback = false
+        ) {
+            put("browseId", "FEmusic_liked_albums")
+        } ?: return@withContext emptyList()
+
+        InnerTubeParsers.extractVisitorData(response)?.let { cachedVisitorData = it }
+        InnerTubeParsers.parseLikedAlbums(response)
     }
 
     suspend fun getAccountInfo(): AccountInfo? = withContext(Dispatchers.IO) {
@@ -429,6 +597,22 @@ class InnerTubeClient(
         firstCode
     }
 
+    suspend fun getBrowseSongsWithParams(browseId: String, params: String? = null): List<Song> = withContext(Dispatchers.IO) {
+        if (browseId.isBlank()) return@withContext emptyList()
+        val response = postWebRemix(
+            endpointPath = "browse?prettyPrint=false",
+            allowAnonymousFallback = true
+        ) {
+            put("browseId", browseId)
+            if (!params.isNullOrBlank()) {
+                put("params", params)
+            }
+        } ?: return@withContext emptyList()
+
+        InnerTubeParsers.extractVisitorData(response)?.let { cachedVisitorData = it }
+        InnerTubeParsers.parsePlaylistSongs(response)
+    }
+
     suspend fun getPlaylistSongs(browseId: String): List<Song> = withContext(Dispatchers.IO) {
         val isPrivateLibrary = browseId == "VLLM" || browseId == "FEmusic_liked_videos"
         val response = postWebRemix(
@@ -440,6 +624,18 @@ class InnerTubeClient(
 
         InnerTubeParsers.extractVisitorData(response)?.let { cachedVisitorData = it }
         InnerTubeParsers.parsePlaylistSongs(response)
+    }
+
+    suspend fun getAlbumTracksAndPlaylistId(browseId: String): AlbumTracksResult = withContext(Dispatchers.IO) {
+        val response = postWebRemix(
+            endpointPath = "browse?prettyPrint=false",
+            allowAnonymousFallback = true
+        ) {
+            put("browseId", browseId)
+        } ?: return@withContext AlbumTracksResult(emptyList(), null)
+
+        InnerTubeParsers.extractVisitorData(response)?.let { cachedVisitorData = it }
+        InnerTubeParsers.parseAlbumTracksAndPlaylistId(response)
     }
 
     suspend fun getRelatedContext(relatedBrowseId: String): RelatedContext = withContext(Dispatchers.IO) {
@@ -484,7 +680,8 @@ class InnerTubeClient(
         videoId: String,
         includeRadio: Boolean = true,
         playlistIdOverride: String? = null,
-        continuationToken: String? = null
+        continuationToken: String? = null,
+        paramsOverride: String? = null
     ): NextResult = withContext(Dispatchers.IO) {
         val response = postWebRemix(
             endpointPath = "next?prettyPrint=false",
@@ -494,6 +691,9 @@ class InnerTubeClient(
                 put("continuation", continuationToken)
             } else {
                 put("videoId", videoId)
+                if (!paramsOverride.isNullOrBlank()) {
+                    put("params", paramsOverride)
+                }
                 if (includeRadio) {
                     val pl = playlistIdOverride?.takeIf { it.isNotBlank() } ?: "RDAMVM$videoId"
                     put("playlistId", pl)
@@ -774,6 +974,8 @@ class InnerTubeClient(
         private const val YTM_BASE_URL = "https://music.youtube.com/youtubei/v1"
         private const val YOUTUBEI_API_URL = "https://youtubei.googleapis.com/youtubei/v1"
         private const val WEB_REMIX_VERSION = "1.20250310.01.00"
+        private const val COMMUNITY_PREVIEW_CONCURRENCY = 3
+        private const val MAX_COMMUNITY_PREVIEW_ITEMS = 6
         private const val SEARCH_SONGS_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
         private const val SEARCH_ARTISTS_PARAMS = "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D"
         private const val SEARCH_ALBUMS_PARAMS = "EgWKAQIYAWoKEAkQBRAKEAMQBA%3D%3D"

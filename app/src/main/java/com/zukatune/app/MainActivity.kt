@@ -24,11 +24,13 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.zukatune.app.auth.LoginActivity
+import com.zukatune.app.auth.SpotifyLoginActivity
 import com.zukatune.app.ui.MainViewModel
 import com.zukatune.app.ui.screens.ArtistScreen
 import com.zukatune.app.ui.screens.HomeScreen
 import com.zukatune.app.ui.screens.LyricsScreen
 import com.zukatune.app.ui.screens.PlayerScreen
+import com.zukatune.app.ui.screens.RecapScreen
 import com.zukatune.app.ui.theme.ZukaTuneTheme
 
 class MainActivity : ComponentActivity() {
@@ -56,6 +58,19 @@ class MainActivity : ComponentActivity() {
             val visitorData = data?.getStringExtra(LoginActivity.EXTRA_VISITOR_DATA)
             if (cookie.isNotBlank()) {
                 mainViewModel.completeAccountLogin(cookie, dataSyncId, visitorData)
+            }
+        }
+    }
+
+    private val spotifyLoginLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val data = result.data
+            val spDc = data?.getStringExtra(SpotifyLoginActivity.EXTRA_SP_DC).orEmpty()
+            val spKey = data?.getStringExtra(SpotifyLoginActivity.EXTRA_SP_KEY).orEmpty()
+            if (spDc.isNotBlank()) {
+                mainViewModel.completeSpotifyLogin(spDc, spKey)
             }
         }
     }
@@ -119,6 +134,16 @@ class MainActivity : ComponentActivity() {
                             },
                             onRequestNotificationPermission = {
                                 requestNotificationPermissionIfNeeded()
+                            },
+                            onLaunchSpotifyLogin = {
+                                spotifyLoginLauncher.launch(
+                                    SpotifyLoginActivity.createIntent(this@MainActivity, clearExistingCookies = true)
+                                )
+                            },
+                            onOpenRecap = {
+                                navController.navigate(ROUTE_RECAP) {
+                                    launchSingleTop = true
+                                }
                             }
                         )
                     }
@@ -142,6 +167,12 @@ class MainActivity : ComponentActivity() {
                             onRequestNotificationPermission = {
                                 requestNotificationPermissionIfNeeded()
                             }
+                        )
+                    }
+                    composable(ROUTE_RECAP) {
+                        RecapScreen(
+                            viewModel = mainViewModel,
+                            onBack = { navController.popBackStack() }
                         )
                     }
                     composable(
@@ -213,6 +244,7 @@ class MainActivity : ComponentActivity() {
         private const val ROUTE_HOME = "home"
         private const val ROUTE_PLAYER = "player"
         private const val ROUTE_LYRICS = "lyrics"
+        private const val ROUTE_RECAP = "recap"
         private const val ROUTE_ARTIST = "artist?name={name}&browseId={browseId}"
     }
 }

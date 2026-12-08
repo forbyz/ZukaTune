@@ -1,5 +1,6 @@
 package com.zukatune.app.playback
 
+import com.zukatune.app.data.innertube.VideoContentClassifier
 import com.zukatune.app.model.RelatedContext
 import com.zukatune.app.model.Song
 
@@ -577,10 +578,12 @@ object RadioQueueEngine {
         relatedContext: RelatedContext? = null,
         existingQueue: List<Song> = emptyList(),
         recentHistoryIds: Set<String> = emptySet(),
-        maxCount: Int = 12
+        maxCount: Int = 12,
+        preferredArtistName: String? = null
     ): List<Song> {
         if (candidates.isEmpty() || maxCount <= 0) return emptyList()
 
+        val preferredArtistKey = preferredArtistName?.takeIf { it.isNotBlank() }?.let(::normalizeArtistKey)
         val seedProfile = extractProfile(seedSong, relatedContext)
         val lastProfile = extractProfile(lastTrack, null)
         val lastDrifted = isHardContrast(seedProfile, lastProfile)
@@ -624,6 +627,7 @@ object RadioQueueEngine {
         val bestBySemanticKey = LinkedHashMap<Pair<String, String>, ScoredCandidate>()
         for (candItem in bestByVideoId.values) {
             val cand = candItem.song
+            if (VideoContentClassifier.isGameOrAnimeClip(cand)) continue
             val semKey = semanticKey(cand)
             if (semKey in existingSemanticKeys) continue
 
@@ -644,12 +648,19 @@ object RadioQueueEngine {
             val seedCompat = computeCompatibility(seedProfile, cand, candProfile, relatedSongIds, checkSimilarArtists = true)
             val sourceTrust = computeSourceTrust(candItem.source, candItem.sourceRank)
             val recencyPenalty = if (cand.videoId in recentHistoryIds) 20.0 else 0.0
+            val albumArtistBonus = if (!preferredArtistKey.isNullOrBlank() &&
+                (semKey.second == preferredArtistKey || cand.resolvedArtists().any { normalizeArtistKey(it.name) == preferredArtistKey })
+            ) {
+                18.0
+            } else {
+                0.0
+            }
 
             val score = if (lastDrifted) {
-                seedCompat + sourceTrust - recencyPenalty
+                seedCompat + sourceTrust + albumArtistBonus - recencyPenalty
             } else {
                 val lastCompat = computeCompatibility(lastProfile, cand, candProfile, relatedSongIds, checkSimilarArtists = false)
-                (0.80 * seedCompat) + (0.20 * lastCompat) + sourceTrust - recencyPenalty
+                (0.80 * seedCompat) + (0.20 * lastCompat) + sourceTrust + albumArtistBonus - recencyPenalty
             }
 
             val scored = ScoredCandidate(
@@ -735,6 +746,29 @@ object RadioQueueEngine {
         }
 
         return selected
+    }
+
+    /**
+     * "Putar Setelah Ini" (Play After This) inserts immediately at `currentIndex + 1` (LIFO),
+     * even ahead of earlier "Putar Berikutnya" items.
+     */
+    fun findAfterCurrentInsertIndex(queue: List<Song>, currentIndex: Int): Int {
+        if (queue.isEmpty()) return 0
+        return (currentIndex + 1).coerceIn(0, queue.size)
+    }
+
+    /**
+     * "Putar Berikutnya" (Play Next) appends at the end of the contiguous `isPriorityNext = true`
+     * block after `currentIndex` (FIFO), before remaining album/playlist tracks or auto-radio.
+     */
+    fun findPriorityNextInsertIndex(queue: List<Song>, currentIndex: Int): Int {
+        if (queue.isEmpty()) return 0
+        val start = (currentIndex + 1).coerceIn(0, queue.size)
+        var idx = start
+        while (idx < queue.size && queue[idx].isPriorityNext) {
+            idx++
+        }
+        return idx
     }
 
     /**

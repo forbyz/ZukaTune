@@ -23,11 +23,17 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.ShuffleOrder
 import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.zukatune.app.AppContainer
+import com.zukatune.app.PlaybackQueueBridge
+import com.zukatune.app.QueueRemoval
 import com.zukatune.app.ZukaTuneApp
 import com.zukatune.app.MainActivity
+import com.zukatune.app.data.db.PlayEventEntity
+import com.zukatune.app.data.innertube.VideoContentClassifier
 import com.zukatune.app.data.network.NetworkClient
 import com.zukatune.app.data.stream.ChunkedAudioDataSource
 import com.zukatune.app.model.ArtistSummary
@@ -96,6 +102,48 @@ class PlaybackService : MediaSessionService() {
     @Volatile private var trackedAnchorWallMs: Long = 0L
     @Volatile private var trackedIsPlaying: Boolean = false
     @Volatile private var trackedDurationMs: Long = 0L
+
+    // Real active play-time tracker for Recap play_events (>= 10s threshold)
+    private var recapSong: Song? = null
+    private var recapAccumulatedMs: Long = 0L
+    private var recapSegmentStartWallMs: Long = 0L
+
+    private fun pauseRecapSegment() {
+        if (recapSegmentStartWallMs > 0L) {
+            recapAccumulatedMs += (SystemClock.elapsedRealtime() - recapSegmentStartWallMs).coerceAtLeast(0L)
+            recapSegmentStartWallMs = 0L
+        }
+    }
+
+    private fun flushRecapEventIfEligible(container: AppContainer, detachedOnDestroy: Boolean = false) {
+        pauseRecapSegment()
+        val finishedSong = recapSong
+        val totalPlayedMs = recapAccumulatedMs
+        recapSong = null
+        recapAccumulatedMs = 0L
+        recapSegmentStartWallMs = 0L
+
+        if (finishedSong != null && finishedSong.videoId.isNotBlank() && totalPlayedMs >= MIN_RECAP_PLAY_MS) {
+            val event = PlayEventEntity(
+                videoId = finishedSong.videoId,
+                title = finishedSong.title,
+                artist = finishedSong.artist,
+                album = finishedSong.album,
+                thumbnailUrl = finishedSong.thumbnailUrl,
+                timestampMs = System.currentTimeMillis(),
+                playTimeMs = totalPlayedMs
+            )
+            if (detachedOnDestroy) {
+                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                    runCatching { container.database.recapDao().insertEvent(event) }
+                }
+            } else {
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching { container.database.recapDao().insertEvent(event) }
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -225,11 +273,26 @@ class PlaybackService : MediaSessionService() {
             }
         }
 
+        // React when Putar Otomatis (Autoplay) is toggled ON/OFF
+        serviceScope.launch {
+            container.autoplayEnabled.collectLatest { enabled ->
+                if (!enabled) {
+                    container.playbackQueueBridge?.clearUpcomingAutoRadio()
+                } else {
+                    val cur = player.currentMediaItem?.let(MediaItemMapper::toSong)
+                    if (cur != null) {
+                        maybeAppendAutoRadio(player, cur)
+                    }
+                }
+            }
+        }
+
         player.addListener(object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 transitionTimestampMs = System.currentTimeMillis()
                 recoveryJob?.cancel()
                 pendingNetworkRecovery = false
+                flushRecapEventIfEligible(container)
                 val item = mediaItem ?: run {
                     container.playbackHistoryReporter.onTrackEnded(
                         player.currentPosition.coerceAtLeast(0L)
@@ -240,6 +303,10 @@ class PlaybackService : MediaSessionService() {
                 }
                 val song = MediaItemMapper.toSong(item)
                 if (song.videoId.isBlank()) return
+
+                recapSong = song
+                recapAccumulatedMs = 0L
+                recapSegmentStartWallMs = if (player.isPlaying) SystemClock.elapsedRealtime() else 0L
 
                 failedClientsByVideo.remove(song.videoId)
                 transientRetriesByVideo.remove(song.videoId)
@@ -281,11 +348,25 @@ class PlaybackService : MediaSessionService() {
                 preloadUpcoming(player)
             }
 
+            override fun onRepeatModeChanged(repeatMode: Int) {
+                if (repeatMode == Player.REPEAT_MODE_OFF) {
+                    val cur = player.currentMediaItem?.let(MediaItemMapper::toSong) ?: return
+                    maybeAppendAutoRadio(player, cur)
+                }
+            }
+
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 val posMs = player.currentPosition.coerceAtLeast(0L)
                 trackedAnchorPosMs = posMs
                 trackedAnchorWallMs = SystemClock.elapsedRealtime()
                 trackedIsPlaying = isPlaying
+                if (isPlaying) {
+                    if (recapSong != null && recapSegmentStartWallMs == 0L) {
+                        recapSegmentStartWallMs = SystemClock.elapsedRealtime()
+                    }
+                } else {
+                    pauseRecapSegment()
+                }
                 if (player.duration > 0L) {
                     trackedDurationMs = player.duration
                 }
@@ -304,6 +385,17 @@ class PlaybackService : MediaSessionService() {
                     container.playbackHistoryReporter.onTrackEnded(
                         oldPosition.positionMs.coerceAtLeast(0L)
                     )
+                } else if (
+                    reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION &&
+                    !oldVideoId.isNullOrBlank() &&
+                    oldVideoId == newVideoId
+                ) {
+                    flushRecapEventIfEligible(container)
+                    player.currentMediaItem?.let(MediaItemMapper::toSong)?.takeIf { it.videoId.isNotBlank() }?.let { song ->
+                        recapSong = song
+                        recapAccumulatedMs = 0L
+                        recapSegmentStartWallMs = if (player.isPlaying) SystemClock.elapsedRealtime() else 0L
+                    }
                 } else if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                     val oldPos = oldPosition.positionMs.coerceAtLeast(0L)
                     val newPos = newPosition.positionMs.coerceAtLeast(0L)
@@ -340,6 +432,7 @@ class PlaybackService : MediaSessionService() {
                     preloadUpcoming(player)
                 }
                 if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) {
+                    flushRecapEventIfEligible(container)
                     container.playbackHistoryReporter.onTrackEnded(
                         player.currentPosition.coerceAtLeast(0L)
                     )
@@ -417,10 +510,252 @@ class PlaybackService : MediaSessionService() {
         )
 
         exoPlayer = player
+        container.playbackQueueBridge = createQueueBridge(player, container)
         mediaSession = MediaSession.Builder(this, player)
             .setSessionActivity(sessionActivityIntent)
             .setBitmapLoader(CacheBitmapLoader(container.coilBitmapLoader))
             .build()
+    }
+
+    private enum class ShuffleInsertAnchor {
+        AFTER_CURRENT,
+        END_OF_PRIORITY_NEXT,
+        BEFORE_AUTO_RADIO,
+        KEEP_TIMELINE_INDEX
+    }
+
+    private fun createQueueBridge(
+        player: ExoPlayer,
+        container: AppContainer
+    ): PlaybackQueueBridge = object : PlaybackQueueBridge {
+        override fun insertAfterCurrent(songs: List<Song>) {
+            insertSongsIntoPlayer(
+                player = player,
+                songs = songs,
+                isPriorityNext = true,
+                anchor = ShuffleInsertAnchor.AFTER_CURRENT
+            )
+        }
+
+        override fun insertPriorityNext(songs: List<Song>) {
+            insertSongsIntoPlayer(
+                player = player,
+                songs = songs,
+                isPriorityNext = true,
+                anchor = ShuffleInsertAnchor.END_OF_PRIORITY_NEXT
+            )
+        }
+
+        override fun appendManual(songs: List<Song>) {
+            insertSongsIntoPlayer(
+                player = player,
+                songs = songs,
+                isPriorityNext = false,
+                anchor = ShuffleInsertAnchor.BEFORE_AUTO_RADIO
+            )
+        }
+
+        override fun moveItem(fromIndex: Int, toIndex: Int) {
+            val count = player.mediaItemCount
+            val currentIdx = player.currentMediaItemIndex
+            if (fromIndex !in 0 until count || toIndex !in 0 until count) return
+            if (fromIndex == toIndex || fromIndex == currentIdx || toIndex == currentIdx) return
+
+            val shuffleEnabled = player.shuffleModeEnabled
+            val oldOrder = if (shuffleEnabled) readShuffleTraversalOrder(player) else emptyList()
+            player.moveMediaItem(fromIndex, toIndex)
+            if (shuffleEnabled && oldOrder.isNotEmpty()) {
+                val remapped = oldOrder.map { oldIdx ->
+                    when {
+                        oldIdx == fromIndex -> toIndex
+                        fromIndex < toIndex && oldIdx in (fromIndex + 1)..toIndex -> oldIdx - 1
+                        fromIndex > toIndex && oldIdx in toIndex until fromIndex -> oldIdx + 1
+                        else -> oldIdx
+                    }
+                }
+                player.setShuffleOrder(
+                    ShuffleOrder.DefaultShuffleOrder(remapped.toIntArray(), System.currentTimeMillis())
+                )
+            }
+            preloadUpcoming(player)
+        }
+
+        override fun moveItemToNext(fromIndex: Int) {
+            val count = player.mediaItemCount
+            val currentIdx = player.currentMediaItemIndex
+            if (count < 2 || currentIdx == C.INDEX_UNSET) return
+            if (fromIndex !in 0 until count || fromIndex == currentIdx) return
+
+            if (player.shuffleModeEnabled) {
+                val order = readShuffleTraversalOrder(player).toMutableList()
+                val fromPos = order.indexOf(fromIndex)
+                val curPos = order.indexOf(currentIdx)
+                if (fromPos == -1 || curPos == -1) return
+                order.removeAt(fromPos)
+                val adjustedCurPos = order.indexOf(currentIdx)
+                val destPos = (adjustedCurPos + 1).coerceIn(0, order.size)
+                order.add(destPos, fromIndex)
+                player.setShuffleOrder(
+                    ShuffleOrder.DefaultShuffleOrder(order.toIntArray(), System.currentTimeMillis())
+                )
+                preloadUpcoming(player)
+                return
+            }
+
+            val destIndex = if (fromIndex < currentIdx) {
+                currentIdx.coerceIn(0, count - 1)
+            } else {
+                (currentIdx + 1).coerceAtMost(count - 1)
+            }
+            if (fromIndex != destIndex) {
+                player.moveMediaItem(fromIndex, destIndex)
+                preloadUpcoming(player)
+            }
+        }
+
+        override fun removeItemAt(index: Int): QueueRemoval? {
+            val count = player.mediaItemCount
+            val currentIdx = player.currentMediaItemIndex
+            if (index !in 0 until count || index == currentIdx) return null
+            val song = MediaItemMapper.toSong(player.getMediaItemAt(index))
+            val shuffleEnabled = player.shuffleModeEnabled
+            val oldOrder = if (shuffleEnabled) readShuffleTraversalOrder(player) else emptyList()
+            player.removeMediaItem(index)
+            if (shuffleEnabled && oldOrder.isNotEmpty()) {
+                val remapped = oldOrder.filter { it != index }.map { if (it > index) it - 1 else it }
+                player.setShuffleOrder(
+                    ShuffleOrder.DefaultShuffleOrder(remapped.toIntArray(), System.currentTimeMillis())
+                )
+            }
+            preloadUpcoming(player)
+            return QueueRemoval(song = song, index = index)
+        }
+
+        override fun restoreRemovedItem(removal: QueueRemoval): Boolean {
+            if (removal.song.videoId.isBlank()) return false
+            val targetIdx = removal.index.coerceIn(0, player.mediaItemCount)
+            insertSongsIntoPlayer(
+                player = player,
+                songs = listOf(removal.song),
+                isPriorityNext = removal.song.isPriorityNext,
+                anchor = ShuffleInsertAnchor.KEEP_TIMELINE_INDEX,
+                explicitInsertIndex = targetIdx,
+                preserveAutoRadio = removal.song.isAutoRadio
+            )
+            return true
+        }
+
+        override fun clearUpcomingAutoRadio() {
+            radioJob?.cancel()
+            radioJob = null
+            sessionCandidateBuffer.clear()
+            val curIdx = player.currentMediaItemIndex
+            val queue = readPlayerQueue(player)
+            val indicesToRemove = (queue.lastIndex downTo (curIdx + 1).coerceAtLeast(0))
+                .filter { queue[it].isAutoRadio }
+            if (indicesToRemove.isEmpty()) return
+
+            val shuffleEnabled = player.shuffleModeEnabled
+            val oldOrder = if (shuffleEnabled) readShuffleTraversalOrder(player) else emptyList()
+            val removedSet = indicesToRemove.toHashSet()
+            for (idx in indicesToRemove) {
+                player.removeMediaItem(idx)
+            }
+            if (shuffleEnabled && oldOrder.isNotEmpty()) {
+                val survivingOld = oldOrder.filter { it !in removedSet }
+                val remapped = survivingOld.map { oldIdx ->
+                    oldIdx - indicesToRemove.count { removed -> removed < oldIdx }
+                }
+                player.setShuffleOrder(
+                    ShuffleOrder.DefaultShuffleOrder(remapped.toIntArray(), System.currentTimeMillis())
+                )
+            }
+            preloadUpcoming(player)
+        }
+    }
+
+    private fun insertSongsIntoPlayer(
+        player: ExoPlayer,
+        songs: List<Song>,
+        isPriorityNext: Boolean,
+        anchor: ShuffleInsertAnchor,
+        explicitInsertIndex: Int? = null,
+        preserveAutoRadio: Boolean = false
+    ) {
+        if (songs.isEmpty()) return
+        val currentQueue = readPlayerQueue(player)
+        val currentIdx = player.currentMediaItemIndex
+        val insertIdx = explicitInsertIndex?.coerceIn(0, player.mediaItemCount)
+            ?: when (anchor) {
+                ShuffleInsertAnchor.AFTER_CURRENT ->
+                    RadioQueueEngine.findAfterCurrentInsertIndex(currentQueue, currentIdx)
+                ShuffleInsertAnchor.END_OF_PRIORITY_NEXT ->
+                    RadioQueueEngine.findPriorityNextInsertIndex(currentQueue, currentIdx)
+                ShuffleInsertAnchor.BEFORE_AUTO_RADIO, ShuffleInsertAnchor.KEEP_TIMELINE_INDEX ->
+                    RadioQueueEngine.findManualInsertIndex(currentQueue, currentIdx)
+            }.coerceIn(0, player.mediaItemCount)
+
+        val prepared = songs.map { raw ->
+            MediaItemMapper.toMediaItem(
+                raw.copy(
+                    isAutoRadio = if (preserveAutoRadio) raw.isAutoRadio else false,
+                    isPriorityNext = isPriorityNext,
+                    queueEntryId = java.util.UUID.randomUUID().toString()
+                )
+            )
+        }
+
+        val shuffleEnabled = player.shuffleModeEnabled && player.mediaItemCount > 0
+        val oldOrder = if (shuffleEnabled) readShuffleTraversalOrder(player) else emptyList()
+        player.addMediaItems(insertIdx, prepared)
+        if (shuffleEnabled && oldOrder.isNotEmpty()) {
+            val shifted = oldOrder.map { oldIdx -> if (oldIdx >= insertIdx) oldIdx + prepared.size else oldIdx }.toMutableList()
+            val curShufflePos = shifted.indexOf(currentIdx).let { if (it >= 0) it else 0 }
+            val newIndices = (insertIdx until (insertIdx + prepared.size)).toList()
+
+            val shuffleInsertPos = when (anchor) {
+                ShuffleInsertAnchor.AFTER_CURRENT -> (curShufflePos + 1).coerceIn(0, shifted.size)
+                ShuffleInsertAnchor.END_OF_PRIORITY_NEXT -> {
+                    val queueAfter = readPlayerQueue(player)
+                    var pos = curShufflePos + 1
+                    while (pos < shifted.size && queueAfter.getOrNull(shifted[pos])?.isPriorityNext == true) {
+                        pos++
+                    }
+                    pos.coerceIn(0, shifted.size)
+                }
+                ShuffleInsertAnchor.BEFORE_AUTO_RADIO -> {
+                    val queueAfter = readPlayerQueue(player)
+                    val firstRadioPos = ((curShufflePos + 1) until shifted.size).firstOrNull { pos ->
+                        queueAfter.getOrNull(shifted[pos])?.isAutoRadio == true
+                    }
+                    (firstRadioPos ?: shifted.size).coerceIn(0, shifted.size)
+                }
+                ShuffleInsertAnchor.KEEP_TIMELINE_INDEX -> insertIdx.coerceIn(0, shifted.size)
+            }
+            shifted.addAll(shuffleInsertPos, newIndices)
+            player.setShuffleOrder(
+                ShuffleOrder.DefaultShuffleOrder(shifted.toIntArray(), System.currentTimeMillis())
+            )
+        }
+        preloadUpcoming(player)
+    }
+
+    private fun readShuffleTraversalOrder(player: ExoPlayer): List<Int> {
+        val timeline = player.currentTimeline
+        if (timeline.isEmpty) return emptyList()
+        val result = ArrayList<Int>(timeline.windowCount)
+        var idx = timeline.getFirstWindowIndex(true)
+        while (idx != C.INDEX_UNSET && result.size < timeline.windowCount) {
+            result.add(idx)
+            idx = timeline.getNextWindowIndex(idx, Player.REPEAT_MODE_OFF, true)
+        }
+        if (result.size != timeline.windowCount) {
+            val present = result.toHashSet()
+            for (i in 0 until timeline.windowCount) {
+                if (i !in present) result.add(i)
+            }
+        }
+        return result
     }
 
     private fun resolveTrackDurationMs(player: ExoPlayer, song: Song): Long {
@@ -665,11 +1000,13 @@ class PlaybackService : MediaSessionService() {
 
     private fun maybeAppendAutoRadio(player: ExoPlayer, currentSong: Song) {
         val container = (application as ZukaTuneApp).container
-        val session = container.queueSession.value
-        if (session.mode != QueueMode.NON_PLAYLIST_RADIO) return
+        if (!container.autoplayEnabled.value) return
+        if (player.repeatMode != Player.REPEAT_MODE_OFF) return
 
+        val session = container.queueSession.value
         val remaining = player.mediaItemCount - 1 - player.currentMediaItemIndex
-        if (remaining > 4) return
+        val triggerThreshold = if (session.mode == QueueMode.NON_PLAYLIST_RADIO) 4 else 2
+        if (remaining > triggerThreshold) return
 
         syncRadioSession(session.sessionId)
         val capturedSessionId = session.sessionId
@@ -704,13 +1041,15 @@ class PlaybackService : MediaSessionService() {
                     relatedContext = sessionRelatedContext,
                     existingQueue = initialQueue,
                     recentHistoryIds = recentHistoryIds,
-                    maxCount = RADIO_BATCH_SIZE
+                    maxCount = RADIO_BATCH_SIZE,
+                    preferredArtistName = session.sourceArtistName
                 )
                 if (bufferedBatch.size >= MIN_HEALTHY_BATCH) {
                     val pickedIds = bufferedBatch.mapTo(HashSet()) { it.videoId }
                     sessionCandidateBuffer.removeAll { it.song.videoId in pickedIds }
                     appendRadioSongs(
                         player = player,
+                        container = container,
                         songs = bufferedBatch,
                         sessionId = capturedSessionId,
                         seedSong = seedSong,
@@ -723,11 +1062,14 @@ class PlaybackService : MediaSessionService() {
             val incomingCandidates = mutableListOf<RadioCandidate>()
 
             if (!sessionInitialSeedFetched) {
-                val (nextResult, relatedCtx) = withContext(Dispatchers.IO) {
+                val (nextResult, relatedCtx, albumArtistSongs) = withContext(Dispatchers.IO) {
+                    val useAlbumRadioParams = session.mode == QueueMode.ALBUM && !session.albumPlaylistId.isNullOrBlank()
                     val next = runCatching {
                         container.innerTube.getNextQueueAndLyricsId(
                             videoId = seedSong.videoId,
-                            includeRadio = true
+                            includeRadio = true,
+                            playlistIdOverride = if (useAlbumRadioParams) session.albumPlaylistId else null,
+                            paramsOverride = if (useAlbumRadioParams) ALBUM_RADIO_PARAMS else null
                         )
                     }.getOrNull()
 
@@ -738,7 +1080,19 @@ class PlaybackService : MediaSessionService() {
                     } else {
                         null
                     }
-                    next to related
+
+                    val artistSongs = if (session.mode == QueueMode.ALBUM && !session.sourceArtistName.isNullOrBlank()) {
+                        runCatching {
+                            container.innerTube.getArtistPage(
+                                browseId = session.sourceArtistBrowseId,
+                                artistName = session.sourceArtistName
+                            ).topSongs
+                        }.getOrDefault(emptyList())
+                    } else {
+                        emptyList()
+                    }
+
+                    Triple(next, related, artistSongs)
                 }
 
                 if (capturedSessionId != activeSessionId || container.queueSession.value.sessionId != capturedSessionId) {
@@ -766,6 +1120,15 @@ class PlaybackService : MediaSessionService() {
                             RadioCandidate(
                                 song = s,
                                 source = CandidateSource.SEED_RADIO_INITIAL,
+                                sourceRank = idx
+                            )
+                        )
+                    }
+                    albumArtistSongs.forEachIndexed { idx, s ->
+                        incomingCandidates.add(
+                            RadioCandidate(
+                                song = s,
+                                source = CandidateSource.SIMILAR_ARTIST_TOP,
                                 sourceRank = idx
                             )
                         )
@@ -832,7 +1195,8 @@ class PlaybackService : MediaSessionService() {
                 relatedContext = sessionRelatedContext,
                 existingQueue = currentQueue,
                 recentHistoryIds = recentHistoryIds,
-                maxCount = RADIO_BATCH_SIZE
+                maxCount = RADIO_BATCH_SIZE,
+                preferredArtistName = session.sourceArtistName
             )
 
             // Seed-Anchored Expansion if continuation drifted or initial pool had too few genre-clean tracks
@@ -897,7 +1261,8 @@ class PlaybackService : MediaSessionService() {
                             relatedContext = sessionRelatedContext,
                             existingQueue = refreshedQueue,
                             recentHistoryIds = recentHistoryIds,
-                            maxCount = RADIO_BATCH_SIZE
+                            maxCount = RADIO_BATCH_SIZE,
+                            preferredArtistName = session.sourceArtistName
                         )
                     }
                 }
@@ -927,6 +1292,7 @@ class PlaybackService : MediaSessionService() {
             if (chosenSongs.isNotEmpty()) {
                 appendRadioSongs(
                     player = player,
+                    container = container,
                     songs = chosenSongs,
                     sessionId = capturedSessionId,
                     seedSong = seedSong,
@@ -941,16 +1307,48 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    private fun appendRadioSongs(
+    private suspend fun appendRadioSongs(
         player: ExoPlayer,
+        container: AppContainer,
         songs: List<Song>,
         sessionId: Long,
         seedSong: Song,
         poolSummary: String
     ) {
-        val toAdd = songs.map { MediaItemMapper.toMediaItem(it.copy(isAutoRadio = true)) }
+        val preferOfficial = container.preferOfficialAudio.value
+        val existingIds = readPlayerQueue(player).mapTo(HashSet()) { it.videoId }
+        val resolvedSongs = withContext(Dispatchers.IO) {
+            songs.mapNotNull { candidate ->
+                val resolved = if (preferOfficial) {
+                    container.officialAudioResolver.resolveOfficialAudio(candidate)
+                } else {
+                    candidate
+                }
+                if (resolved.videoId.isBlank() ||
+                    resolved.videoId in existingIds ||
+                    VideoContentClassifier.isGameOrAnimeClip(resolved)
+                ) {
+                    null
+                } else {
+                    existingIds.add(resolved.videoId)
+                    resolved
+                }
+            }
+        }
+        if (sessionId != activeSessionId || container.queueSession.value.sessionId != sessionId) return
+        if (resolvedSongs.isEmpty()) return
+
+        val toAdd = resolvedSongs.map { song ->
+            MediaItemMapper.toMediaItem(
+                song.copy(
+                    isAutoRadio = true,
+                    isPriorityNext = false,
+                    queueEntryId = java.util.UUID.randomUUID().toString()
+                )
+            )
+        }
         player.addMediaItems(toAdd)
-        for (song in songs) {
+        for (song in resolvedSongs) {
             if (song.videoId.isNotBlank() && sessionVerifiedAnchorSongs.none { it.videoId == song.videoId }) {
                 sessionVerifiedAnchorSongs.addLast(song)
                 while (sessionVerifiedAnchorSongs.size > MAX_VERIFIED_ANCHORS) {
@@ -961,7 +1359,7 @@ class PlaybackService : MediaSessionService() {
         preloadUpcoming(player)
         Log.i(
             TAG,
-            "Auto-Radio session=$sessionId appended ${toAdd.size} tracks for seed=${seedSong.videoId} ($poolSummary)"
+            "Auto-Radio session=$sessionId appended ${toAdd.size} tracks for seed=${seedSong.videoId} mode=${container.queueSession.value.mode} ($poolSummary)"
         )
     }
 
@@ -977,6 +1375,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        val appContainer = (application as ZukaTuneApp).container
+        appContainer.playbackQueueBridge = null
         radioJob?.cancel()
         recoveryJob?.cancel()
         networkCallback?.let { cb ->
@@ -988,6 +1388,7 @@ class PlaybackService : MediaSessionService() {
         notificationLyricsManager = null
         exoPlayer?.let { player ->
             val container = (application as ZukaTuneApp).container
+            flushRecapEventIfEligible(container, detachedOnDestroy = true)
             container.playbackHistoryReporter.onTrackEnded(player.currentPosition.coerceAtLeast(0L))
         }
         serviceScope.cancel()
@@ -1003,10 +1404,12 @@ class PlaybackService : MediaSessionService() {
     companion object {
         private const val TAG = "PlaybackService"
         const val ACTION_DISABLE_NOTIFICATION_LYRICS = "com.zukatune.app.action.DISABLE_NOTIFICATION_LYRICS"
+        private const val ALBUM_RADIO_PARAMS = "wAEB"
         private val TRANSIENT_RECOVERY_DELAYS_MS = longArrayOf(1_000L, 2_500L)
         private const val RADIO_BATCH_SIZE = 8
         private const val MIN_HEALTHY_BATCH = 4
         private const val MAX_CANDIDATE_BUFFER = 60
         private const val MAX_VERIFIED_ANCHORS = 15
+        private const val MIN_RECAP_PLAY_MS = 10_000L
     }
 }

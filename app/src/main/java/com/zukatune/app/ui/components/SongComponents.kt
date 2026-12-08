@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.MoreVert
@@ -45,6 +46,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,12 +70,21 @@ import com.zukatune.app.R
 import com.zukatune.app.data.db.PlaylistWithSongs
 import com.zukatune.app.model.ArtistAlbum
 import com.zukatune.app.model.ArtistRef
+import com.zukatune.app.model.ContentCategory
 import com.zukatune.app.model.Song
 import com.zukatune.app.playback.PlaybackUiState
 import com.zukatune.app.ui.theme.AccentCoral
+import com.zukatune.app.ui.theme.DividerSubtle
 import com.zukatune.app.ui.theme.SurfaceDark
 import com.zukatune.app.ui.theme.SurfaceElevated
 import com.zukatune.app.ui.theme.TextSecondary
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.HorizontalDivider
+import sh.calvin.reorderable.ReorderableItem
+import sh.calvin.reorderable.rememberReorderableLazyListState
 
 fun formatDurationSec(seconds: Int): String {
     if (seconds <= 0) return ""
@@ -317,9 +328,42 @@ fun SongRow(
     isDownloading: Boolean = false,
     onDownload: (() -> Unit)? = null,
     onRemoveDownload: (() -> Unit)? = null,
+    onPlayAfterThis: (() -> Unit)? = null,
+    isInQueue: Boolean = false,
+    onRemoveFromQueue: (() -> Unit)? = null,
+    onMoveToNextInQueue: (() -> Unit)? = null,
+    onRemoveFromPlaylist: (() -> Unit)? = null,
+    trailingDragModifier: Modifier? = null,
     modifier: Modifier = Modifier
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
+    var actionSheetOpen by remember { mutableStateOf(false) }
+
+    if (actionSheetOpen) {
+        SongActionSheet(
+            song = song,
+            isLiked = isLiked,
+            isInQueue = isInQueue,
+            canMoveToNext = onMoveToNextInQueue != null,
+            isDownloaded = isDownloaded,
+            isDownloading = isDownloading,
+            onDismiss = { actionSheetOpen = false },
+            onPlayAfterThis = onPlayAfterThis,
+            onPlayNext = onPlayNext,
+            onAddToQueue = onAddToQueue,
+            onMoveToNextInQueue = onMoveToNextInQueue,
+            onRemoveFromQueue = if (isInQueue) onRemoveFromQueue else null,
+            onRemoveFromPlaylist = onRemoveFromPlaylist,
+            onToggleLike = onToggleLike,
+            onAddToPlaylist = onAddToPlaylist,
+            onOpenArtist = if (onOpenArtist != null && !song.artist.equals("Unknown Artist", ignoreCase = true)) {
+                onOpenArtist
+            } else {
+                null
+            },
+            onDownload = onDownload,
+            onRemoveDownload = onRemoveDownload
+        )
+    }
 
     Row(
         modifier = modifier
@@ -365,6 +409,27 @@ fun SongRow(
                         maxLines = 1
                     )
                 }
+                val categoryBadge = when (song.contentCategory) {
+                    ContentCategory.MUSIC_VIDEO -> "MV"
+                    ContentCategory.LIVE_PERFORMANCE -> "LIVE"
+                    ContentCategory.OFFICIAL_TRACK, ContentCategory.GAME_ANIME_CLIP -> null
+                }
+                if (categoryBadge != null) {
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = AccentCoral.copy(alpha = 0.22f)
+                    ) {
+                        Text(
+                            text = categoryBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = AccentCoral,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
             }
         }
 
@@ -374,98 +439,260 @@ fun SongRow(
             onDownload = onDownload
         )
 
-        Box {
-            IconButton(onClick = { menuExpanded = true }) {
+        if (trailingDragModifier != null) {
+            Box(
+                modifier = trailingDragModifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(8.dp)),
+                contentAlignment = Alignment.Center
+            ) {
                 Icon(
-                    imageVector = Icons.Default.MoreVert,
-                    contentDescription = "Opsi lagu",
-                    tint = TextSecondary
+                    painter = painterResource(R.drawable.ic_drag_handle),
+                    contentDescription = "Geser urutan",
+                    tint = TextSecondary,
+                    modifier = Modifier.size(20.dp)
                 )
             }
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false }
+        }
+
+        IconButton(onClick = { actionSheetOpen = true }) {
+            Icon(
+                imageVector = Icons.Default.MoreVert,
+                contentDescription = "Opsi lagu",
+                tint = TextSecondary
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SongActionSheet(
+    song: Song,
+    isLiked: Boolean,
+    isInQueue: Boolean = false,
+    canMoveToNext: Boolean = false,
+    isDownloaded: Boolean = false,
+    isDownloading: Boolean = false,
+    onDismiss: () -> Unit,
+    onPlayAfterThis: (() -> Unit)? = null,
+    onPlayNext: (() -> Unit)? = null,
+    onAddToQueue: (() -> Unit)? = null,
+    onMoveToNextInQueue: (() -> Unit)? = null,
+    onRemoveFromQueue: (() -> Unit)? = null,
+    onRemoveFromPlaylist: (() -> Unit)? = null,
+    onToggleLike: (() -> Unit)? = null,
+    onAddToPlaylist: (() -> Unit)? = null,
+    onOpenArtist: (() -> Unit)? = null,
+    onDownload: (() -> Unit)? = null,
+    onRemoveDownload: (() -> Unit)? = null
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceDark
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(bottom = 20.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                DropdownMenuItem(
-                    text = { Text("Putar Berikutnya") },
+                CoverArt(song = song, decodeSizePx = 200, displaySize = 48.dp, cornerRadius = 8.dp)
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = song.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = song.artist,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            HorizontalDivider(color = DividerSubtle, modifier = Modifier.padding(vertical = 6.dp))
+
+            if (onPlayAfterThis != null) {
+                SongActionSheetItem(
+                    iconRes = R.drawable.ic_queue_play_next,
+                    label = "Putar Setelah Ini",
+                    subtitle = "Sisipkan tepat setelah lagu yang sedang diputar",
                     onClick = {
-                        menuExpanded = false
+                        onPlayAfterThis()
+                        onDismiss()
+                    }
+                )
+            }
+            if (onPlayNext != null) {
+                SongActionSheetItem(
+                    iconRes = R.drawable.ic_queue_music,
+                    label = "Putar Berikutnya",
+                    onClick = {
                         onPlayNext()
+                        onDismiss()
                     }
                 )
-                DropdownMenuItem(
-                    text = { Text("Tambah ke Antrean") },
+            }
+            if (onAddToQueue != null) {
+                SongActionSheetItem(
+                    iconRes = R.drawable.ic_playlist_add,
+                    label = "Tambah ke Antrean",
                     onClick = {
-                        menuExpanded = false
                         onAddToQueue()
+                        onDismiss()
                     }
                 )
-                if (onOpenArtist != null && !song.artist.equals("Unknown Artist", ignoreCase = true)) {
-                    DropdownMenuItem(
-                        text = { Text("Buka Artis") },
-                        leadingIcon = {
-                            Icon(imageVector = Icons.Default.Person, contentDescription = null)
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onOpenArtist()
-                        }
-                    )
-                }
-                DropdownMenuItem(
-                    text = { Text(if (isLiked) "Hapus dari Favorit" else "Tambah ke Favorit") },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = if (isLiked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                            contentDescription = null,
-                            tint = if (isLiked) AccentCoral else MaterialTheme.colorScheme.onSurface
-                        )
-                    },
+            }
+            if (canMoveToNext && onMoveToNextInQueue != null) {
+                SongActionSheetItem(
+                    iconRes = R.drawable.ic_queue_play_next,
+                    label = "Pindahkan ke Berikutnya",
                     onClick = {
-                        menuExpanded = false
+                        onMoveToNextInQueue()
+                        onDismiss()
+                    }
+                )
+            }
+            if (isInQueue && onRemoveFromQueue != null) {
+                SongActionSheetItem(
+                    iconVector = Icons.Default.Delete,
+                    label = "Hapus dari Antrean",
+                    tint = AccentCoral,
+                    onClick = {
+                        onRemoveFromQueue()
+                        onDismiss()
+                    }
+                )
+            }
+            if (onRemoveFromPlaylist != null) {
+                SongActionSheetItem(
+                    iconVector = Icons.Default.Delete,
+                    label = "Hapus dari Playlist Ini",
+                    tint = AccentCoral,
+                    onClick = {
+                        onRemoveFromPlaylist()
+                        onDismiss()
+                    }
+                )
+            }
+
+            if (onToggleLike != null) {
+                SongActionSheetItem(
+                    iconVector = if (isLiked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                    label = if (isLiked) "Hapus dari Favorit" else "Tambah ke Favorit",
+                    tint = if (isLiked) AccentCoral else Color.White,
+                    onClick = {
                         onToggleLike()
+                        onDismiss()
                     }
                 )
-                DropdownMenuItem(
-                    text = { Text("Tambah ke Playlist") },
-                    leadingIcon = {
-                        Icon(imageVector = Icons.Default.Add, contentDescription = null)
-                    },
+            }
+            if (onAddToPlaylist != null) {
+                SongActionSheetItem(
+                    iconVector = Icons.Default.Add,
+                    label = "Tambah ke Playlist",
                     onClick = {
-                        menuExpanded = false
                         onAddToPlaylist()
+                        onDismiss()
                     }
                 )
-                if (isDownloaded && onRemoveDownload != null) {
-                    DropdownMenuItem(
-                        text = { Text("Hapus Unduhan") },
-                        leadingIcon = {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_download_done),
-                                contentDescription = null,
-                                tint = AccentCoral
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onRemoveDownload()
-                        }
-                    )
-                } else if (!isDownloading && onDownload != null) {
-                    DropdownMenuItem(
-                        text = { Text("Unduh Lagu") },
-                        leadingIcon = {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_download),
-                                contentDescription = null
-                            )
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onDownload()
-                        }
-                    )
-                }
+            }
+            if (onOpenArtist != null && !song.artist.equals("Unknown Artist", ignoreCase = true)) {
+                SongActionSheetItem(
+                    iconVector = Icons.Default.Person,
+                    label = "Buka Artis",
+                    onClick = {
+                        onOpenArtist()
+                        onDismiss()
+                    }
+                )
+            }
+            if (isDownloaded && onRemoveDownload != null) {
+                SongActionSheetItem(
+                    iconRes = R.drawable.ic_download_done,
+                    label = "Hapus Unduhan Offline",
+                    tint = AccentCoral,
+                    onClick = {
+                        onRemoveDownload()
+                        onDismiss()
+                    }
+                )
+            } else if (!isDownloading && onDownload != null) {
+                SongActionSheetItem(
+                    iconRes = R.drawable.ic_download,
+                    label = "Unduh Lagu",
+                    onClick = {
+                        onDownload()
+                        onDismiss()
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SongActionSheetItem(
+    label: String,
+    subtitle: String? = null,
+    iconRes: Int? = null,
+    iconVector: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    tint: Color = Color.White,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        when {
+            iconRes != null -> Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(22.dp)
+            )
+            iconVector != null -> Icon(
+                imageVector = iconVector,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyLarge,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
@@ -800,7 +1027,17 @@ fun AlbumTracksBottomSheet(
     onDownloadAll: (List<Song>) -> Unit,
     onDownloadSong: (Song) -> Unit,
     onRemoveDownload: (Song) -> Unit,
-    onOpenArtist: ((Song) -> Unit)? = null
+    onOpenArtist: ((Song) -> Unit)? = null,
+    isAlbumFavorite: Boolean = false,
+    onToggleAlbumFavorite: (() -> Unit)? = null,
+    isReordered: Boolean = false,
+    onPlayAfterThis: ((Song) -> Unit)? = null,
+    onPlayCollectionAfterThis: ((List<Song>) -> Unit)? = null,
+    onAddCollectionToQueue: ((List<Song>) -> Unit)? = null,
+    removableQueueIds: Set<String> = emptySet(),
+    onRemoveFromQueue: ((Song) -> Unit)? = null,
+    onReorderSongs: ((fromIndex: Int, toIndex: Int) -> Unit)? = null,
+    onResetOrder: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val headerMeta = remember(album.artistName, album.yearOrType) {
@@ -813,8 +1050,25 @@ fun AlbumTracksBottomSheet(
             .joinToString(" • ")
     }
 
+    val listState = rememberLazyListState()
+    val reorderableState = rememberReorderableLazyListState(listState) { from, to ->
+        val fromKey = from.key as? String ?: return@rememberReorderableLazyListState
+        val toKey = to.key as? String ?: return@rememberReorderableLazyListState
+        val fromIdx = songs.indexOfFirst { "alb_${it.queueEntryId.ifBlank { it.videoId }}" == fromKey }
+        val toIdx = songs.indexOfFirst { "alb_${it.queueEntryId.ifBlank { it.videoId }}" == toKey }
+        if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx) {
+            onReorderSongs?.invoke(fromIdx, toIdx)
+        }
+    }
+
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { !reorderableState.isAnyItemDragging }
+    )
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = SurfaceDark
     ) {
         Column(
@@ -878,6 +1132,15 @@ fun AlbumTracksBottomSheet(
                         )
                     }
                 }
+                if (onToggleAlbumFavorite != null) {
+                    IconButton(onClick = onToggleAlbumFavorite) {
+                        Icon(
+                            imageVector = if (isAlbumFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                            contentDescription = if (isAlbumFavorite) "Hapus Album dari Favorit" else "Tambah Album ke Favorit",
+                            tint = if (isAlbumFavorite) AccentCoral else TextSecondary
+                        )
+                    }
+                }
             }
 
             if (songs.isNotEmpty()) {
@@ -932,6 +1195,95 @@ fun AlbumTracksBottomSheet(
                         Text("Unduh", color = Color.White)
                     }
                 }
+
+                if (onPlayCollectionAfterThis != null || onAddCollectionToQueue != null || (isReordered && onResetOrder != null)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (onPlayCollectionAfterThis != null) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = SurfaceElevated,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable {
+                                        onPlayCollectionAfterThis(songs)
+                                        onDismiss()
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_queue_play_next),
+                                        contentDescription = null,
+                                        tint = AccentCoral,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Putar Setelah Ini", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                                }
+                            }
+                        }
+                        if (onAddCollectionToQueue != null) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = SurfaceElevated,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable {
+                                        onAddCollectionToQueue(songs)
+                                        onDismiss()
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_playlist_add),
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Tambah ke Antrean", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                                }
+                            }
+                        }
+                        if (isReordered && onResetOrder != null) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = AccentCoral.copy(alpha = 0.20f),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable(onClick = onResetOrder)
+                            ) {
+                                Text(
+                                    text = "Reset Urutan",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AccentCoral,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (onReorderSongs != null && songs.size > 1) {
+                    Text(
+                        text = "Tahan & geser untuk urutan sesi pemutaran ini",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+                    )
+                }
             }
 
             when {
@@ -957,32 +1309,120 @@ fun AlbumTracksBottomSheet(
                 }
                 else -> {
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(max = 400.dp)
                     ) {
-                        itemsIndexed(songs, key = { idx, s -> "alb_${idx}_${s.videoId}" }) { idx, song ->
-                            SongRow(
-                                song = song,
-                                isPlaying = song.videoId == activeVideoId,
-                                isLiked = song.videoId in likedIds,
-                                onClick = {
-                                    onPlaySong(songs, idx)
-                                    onDismiss()
-                                },
-                                onPlayNext = { onPlayNext(song) },
-                                onAddToQueue = { onAddToQueue(song) },
-                                onToggleLike = { onToggleLike(song) },
-                                onAddToPlaylist = { onAddToPlaylist(song) },
-                                onOpenArtist = onOpenArtist?.let { cb -> { cb(song) } },
-                                isDownloaded = song.videoId in cachedIds,
-                                isDownloading = song.videoId in downloadingIds,
-                                onDownload = { onDownloadSong(song) },
-                                onRemoveDownload = { onRemoveDownload(song) }
-                            )
+                        itemsIndexed(
+                            songs,
+                            key = { _, s -> "alb_${s.queueEntryId.ifBlank { s.videoId }}" }
+                        ) { idx, song ->
+                            val itemKey = "alb_${song.queueEntryId.ifBlank { song.videoId }}"
+                            if (onReorderSongs != null) {
+                                ReorderableItem(reorderableState, key = itemKey) { isDragging ->
+                                    SongRow(
+                                        song = song,
+                                        isPlaying = song.videoId == activeVideoId,
+                                        isLiked = song.videoId in likedIds,
+                                        onClick = {
+                                            onPlaySong(songs, idx)
+                                            onDismiss()
+                                        },
+                                        onPlayNext = { onPlayNext(song) },
+                                        onAddToQueue = { onAddToQueue(song) },
+                                        onPlayAfterThis = onPlayAfterThis?.let { fn -> { fn(song) } },
+                                        isInQueue = song.videoId in removableQueueIds,
+                                        onRemoveFromQueue = onRemoveFromQueue?.let { fn -> { fn(song) } },
+                                        onToggleLike = { onToggleLike(song) },
+                                        onAddToPlaylist = { onAddToPlaylist(song) },
+                                        onOpenArtist = onOpenArtist?.let { cb -> { cb(song) } },
+                                        isDownloaded = song.videoId in cachedIds,
+                                        isDownloading = song.videoId in downloadingIds,
+                                        onDownload = { onDownloadSong(song) },
+                                        onRemoveDownload = { onRemoveDownload(song) },
+                                        trailingDragModifier = with(this) { Modifier.draggableHandle() },
+                                        modifier = with(this) {
+                                            Modifier
+                                                .longPressDraggableHandle()
+                                                .background(
+                                                    if (isDragging) SurfaceElevated else Color.Transparent
+                                                )
+                                        }
+                                    )
+                                }
+                            } else {
+                                SongRow(
+                                    song = song,
+                                    isPlaying = song.videoId == activeVideoId,
+                                    isLiked = song.videoId in likedIds,
+                                    onClick = {
+                                        onPlaySong(songs, idx)
+                                        onDismiss()
+                                    },
+                                    onPlayNext = { onPlayNext(song) },
+                                    onAddToQueue = { onAddToQueue(song) },
+                                    onPlayAfterThis = onPlayAfterThis?.let { fn -> { fn(song) } },
+                                    isInQueue = song.videoId in removableQueueIds,
+                                    onRemoveFromQueue = onRemoveFromQueue?.let { fn -> { fn(song) } },
+                                    onToggleLike = { onToggleLike(song) },
+                                    onAddToPlaylist = { onAddToPlaylist(song) },
+                                    onOpenArtist = onOpenArtist?.let { cb -> { cb(song) } },
+                                    isDownloaded = song.videoId in cachedIds,
+                                    isDownloading = song.videoId in downloadingIds,
+                                    onDownload = { onDownloadSong(song) },
+                                    onRemoveDownload = { onRemoveDownload(song) }
+                                )
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun QueueRemovalUndoBanner(
+    removedTitle: String,
+    onUndo: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = SurfaceElevated,
+        shadowElevation = 6.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Dihapus dari antrean: $removedTitle",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            TextButton(
+                onClick = onUndo,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                Text("URUNGKAN", color = AccentCoral, fontWeight = FontWeight.Bold)
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(24.dp)
+            ) {
+                Icon(Icons.Default.Close, contentDescription = "Tutup", tint = TextSecondary, modifier = Modifier.size(16.dp))
             }
         }
     }

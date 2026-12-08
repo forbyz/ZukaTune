@@ -3,6 +3,7 @@ package com.zukatune.app.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -70,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.zukatune.app.R
 import com.zukatune.app.model.ArtistAlbum
+import com.zukatune.app.model.ArtistMediaFilter
 import com.zukatune.app.model.ArtistPage
 import com.zukatune.app.model.ArtistRef
 import com.zukatune.app.model.ArtistSummary
@@ -83,12 +85,15 @@ import com.zukatune.app.ui.components.AlbumTracksBottomSheet
 import com.zukatune.app.ui.components.ArtistAvatar
 import com.zukatune.app.ui.components.ArtistPickerSheet
 import com.zukatune.app.ui.components.MiniPlayerBar
+import com.zukatune.app.ui.components.QueueRemovalUndoBanner
 import com.zukatune.app.ui.components.SongRow
 import com.zukatune.app.ui.components.dispatchArtistNavigation
+import kotlinx.coroutines.delay
 import com.zukatune.app.ui.theme.AccentCoral
 import com.zukatune.app.ui.theme.AmoledBlack
 import com.zukatune.app.ui.theme.DividerSubtle
 import com.zukatune.app.ui.theme.SurfaceDark
+import com.zukatune.app.ui.theme.SurfaceElevated
 import com.zukatune.app.ui.theme.TextPrimary
 import com.zukatune.app.ui.theme.TextSecondary
 
@@ -109,6 +114,18 @@ fun ArtistScreen(
     val cachedIds by viewModel.cachedVideoIds.collectAsStateWithLifecycle()
     val downloadingIds by viewModel.downloadingVideoIds.collectAsStateWithLifecycle()
     val albumState by viewModel.activeArtistAlbumState.collectAsStateWithLifecycle()
+    val includeMv by viewModel.artistIncludeMv.collectAsStateWithLifecycle()
+    val includeLive by viewModel.artistIncludeLive.collectAsStateWithLifecycle()
+    val favoriteAlbumIds by viewModel.favoriteAlbumIds.collectAsStateWithLifecycle()
+    val removableQueueIds by viewModel.removableQueueVideoIds.collectAsStateWithLifecycle()
+    val lastRemovedQueueItem by viewModel.lastRemovedQueueItem.collectAsStateWithLifecycle()
+
+    LaunchedEffect(lastRemovedQueueItem) {
+        if (lastRemovedQueueItem != null) {
+            delay(4_500L)
+            viewModel.dismissUndoRemoval()
+        }
+    }
 
     val pageState = artistPages[key] ?: ArtistPageUiState.Loading
     var selectedTab by rememberSaveable(key) { mutableIntStateOf(0) }
@@ -152,9 +169,9 @@ fun ArtistScreen(
             cachedIds = cachedIds,
             downloadingIds = downloadingIds,
             onDismiss = viewModel::closeArtistAlbum,
-            onPlayAll = { songs -> viewModel.playAlbumSongs(songs, 0, shuffle = false) },
-            onShuffleAll = { songs -> viewModel.playAlbumSongs(songs, 0, shuffle = true) },
-            onPlaySong = { songs, idx -> viewModel.playAlbumSongs(songs, idx, shuffle = false) },
+            onPlayAll = { songs -> viewModel.playAlbumSongs(songs, 0, shuffle = false, album = activeAlbum) },
+            onShuffleAll = { songs -> viewModel.playAlbumSongs(songs, 0, shuffle = true, album = activeAlbum) },
+            onPlaySong = { songs, idx -> viewModel.playAlbumSongs(songs, idx, shuffle = false, album = activeAlbum) },
             onPlayNext = viewModel::playNext,
             onAddToQueue = viewModel::addToQueue,
             onToggleLike = viewModel::toggleLike,
@@ -176,7 +193,17 @@ fun ArtistScreen(
                     },
                     onPickMultiple = { artistPickerCandidates = it }
                 )
-            }
+            },
+            isAlbumFavorite = activeAlbum.browseId in favoriteAlbumIds,
+            onToggleAlbumFavorite = { viewModel.toggleFavoriteAlbum(activeAlbum) },
+            isReordered = albumState.isReordered,
+            onPlayAfterThis = viewModel::playAfterThis,
+            onPlayCollectionAfterThis = { songs -> viewModel.playCollectionAfterThis(songs, activeAlbum) },
+            onAddCollectionToQueue = { songs -> viewModel.addCollectionToQueue(songs, activeAlbum) },
+            removableQueueIds = removableQueueIds,
+            onRemoveFromQueue = { song -> viewModel.removeFromQueueByVideoId(song.videoId) },
+            onReorderSongs = viewModel::reorderActiveAlbumSongs,
+            onResetOrder = viewModel::resetActiveAlbumOrder
         )
     }
 
@@ -216,17 +243,26 @@ fun ArtistScreen(
                 }
             },
             bottomBar = {
-                if (playbackState.currentSong != null) {
-                    Surface(color = SurfaceDark) {
-                        MiniPlayerBar(
-                            playbackState = playbackState,
-                            onOpenPlayer = onOpenPlayer,
-                            onTogglePlayPause = viewModel::togglePlayPause,
-                            onSkipNext = viewModel::skipNext,
-                            modifier = Modifier
-                                .navigationBarsPadding()
-                                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    lastRemovedQueueItem?.let { removed ->
+                        QueueRemovalUndoBanner(
+                            removedTitle = removed.song.title,
+                            onUndo = viewModel::undoRemoveFromQueue,
+                            onDismiss = viewModel::dismissUndoRemoval
                         )
+                    }
+                    if (playbackState.currentSong != null) {
+                        Surface(color = SurfaceDark) {
+                            MiniPlayerBar(
+                                playbackState = playbackState,
+                                onOpenPlayer = onOpenPlayer,
+                                onTogglePlayPause = viewModel::togglePlayPause,
+                                onSkipNext = viewModel::skipNext,
+                                modifier = Modifier
+                                    .navigationBarsPadding()
+                                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                            )
+                        }
                     }
                 }
             }
@@ -266,13 +302,16 @@ fun ArtistScreen(
 
                     is ArtistPageUiState.Loaded -> {
                         val page = pageState.page
+                        val filteredSongs = remember(page, includeMv, includeLive) {
+                            page.songsForFilter(ArtistMediaFilter(includeMv = includeMv, includeLive = includeLive))
+                        }
                         val tabs = listOf(
-                            "Lagu Populer (${page.topSongs.size})",
+                            "Lagu (${filteredSongs.size})",
                             "Album & Single (${page.albums.size + page.singles.size})",
                             "Artis Serupa (${page.relatedArtists.size})"
                         )
-                        val onPlayAll = { viewModel.playArtistSongs(page.topSongs, 0, shuffle = false) }
-                        val onShuffleAll = { viewModel.playArtistSongs(page.topSongs, 0, shuffle = true) }
+                        val onPlayAll = { viewModel.playArtistSongs(filteredSongs, 0, shuffle = false) }
+                        val onShuffleAll = { viewModel.playArtistSongs(filteredSongs, 0, shuffle = true) }
 
                         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                             val useTwoPane = maxWidth >= 540.dp && maxWidth > maxHeight
@@ -290,6 +329,7 @@ fun ArtistScreen(
                                     ) {
                                         ArtistHeaderSection(
                                             page = page,
+                                            hasPlayableSongs = filteredSongs.isNotEmpty(),
                                             onPlayAll = onPlayAll,
                                             onShuffleAll = onShuffleAll,
                                             compact = true,
@@ -322,14 +362,26 @@ fun ArtistScreen(
                                             ArtistTabContent(
                                                 selectedTab = selectedTab,
                                                 page = page,
+                                                songs = filteredSongs,
+                                                includeMv = includeMv,
+                                                includeLive = includeLive,
+                                                onResetOfficialOnly = {
+                                                    viewModel.setArtistIncludeMv(false)
+                                                    viewModel.setArtistIncludeLive(false)
+                                                },
+                                                onToggleMv = { viewModel.setArtistIncludeMv(!includeMv) },
+                                                onToggleLive = { viewModel.setArtistIncludeLive(!includeLive) },
                                                 playbackState = playbackState,
                                                 likedIds = likedIds,
                                                 cachedIds = cachedIds,
                                                 downloadingIds = downloadingIds,
+                                                removableQueueIds = removableQueueIds,
                                                 albumColumns = albumColumns,
-                                                onPlaySong = { idx -> viewModel.playArtistSongs(page.topSongs, idx) },
+                                                onPlaySong = { idx -> viewModel.playArtistSongs(filteredSongs, idx) },
+                                                onPlayAfterThis = viewModel::playAfterThis,
                                                 onPlayNext = viewModel::playNext,
                                                 onAddToQueue = viewModel::addToQueue,
+                                                onRemoveFromQueue = { song -> viewModel.removeFromQueueByVideoId(song.videoId) },
                                                 onToggleLike = viewModel::toggleLike,
                                                 onAddToPlaylist = { songForPlaylistDialog = it },
                                                 onOpenSongArtist = { song ->
@@ -357,6 +409,7 @@ fun ArtistScreen(
                                 Column(Modifier.fillMaxSize()) {
                                     ArtistHeaderSection(
                                         page = page,
+                                        hasPlayableSongs = filteredSongs.isNotEmpty(),
                                         onPlayAll = onPlayAll,
                                         onShuffleAll = onShuffleAll,
                                         compact = isCompactHeight
@@ -374,14 +427,26 @@ fun ArtistScreen(
                                         ArtistTabContent(
                                             selectedTab = selectedTab,
                                             page = page,
+                                            songs = filteredSongs,
+                                            includeMv = includeMv,
+                                            includeLive = includeLive,
+                                            onResetOfficialOnly = {
+                                                viewModel.setArtistIncludeMv(false)
+                                                viewModel.setArtistIncludeLive(false)
+                                            },
+                                            onToggleMv = { viewModel.setArtistIncludeMv(!includeMv) },
+                                            onToggleLive = { viewModel.setArtistIncludeLive(!includeLive) },
                                             playbackState = playbackState,
                                             likedIds = likedIds,
                                             cachedIds = cachedIds,
                                             downloadingIds = downloadingIds,
+                                            removableQueueIds = removableQueueIds,
                                             albumColumns = 2,
-                                            onPlaySong = { idx -> viewModel.playArtistSongs(page.topSongs, idx) },
+                                            onPlaySong = { idx -> viewModel.playArtistSongs(filteredSongs, idx) },
+                                            onPlayAfterThis = viewModel::playAfterThis,
                                             onPlayNext = viewModel::playNext,
                                             onAddToQueue = viewModel::addToQueue,
+                                            onRemoveFromQueue = { song -> viewModel.removeFromQueueByVideoId(song.videoId) },
                                             onToggleLike = viewModel::toggleLike,
                                             onAddToPlaylist = { songForPlaylistDialog = it },
                                             onOpenSongArtist = { song ->
@@ -461,14 +526,23 @@ private fun ArtistTabsBar(
 private fun ArtistTabContent(
     selectedTab: Int,
     page: ArtistPage,
+    songs: List<Song>,
+    includeMv: Boolean,
+    includeLive: Boolean,
+    onResetOfficialOnly: () -> Unit,
+    onToggleMv: () -> Unit,
+    onToggleLive: () -> Unit,
     playbackState: PlaybackUiState,
     likedIds: Set<String>,
     cachedIds: Set<String>,
     downloadingIds: Set<String>,
+    removableQueueIds: Set<String>,
     albumColumns: Int,
     onPlaySong: (Int) -> Unit,
+    onPlayAfterThis: (Song) -> Unit,
     onPlayNext: (Song) -> Unit,
     onAddToQueue: (Song) -> Unit,
+    onRemoveFromQueue: (Song) -> Unit,
     onToggleLike: (Song) -> Unit,
     onAddToPlaylist: (Song) -> Unit,
     onOpenSongArtist: (Song) -> Unit,
@@ -480,34 +554,65 @@ private fun ArtistTabContent(
     val columns = albumColumns.coerceAtLeast(1)
     when (selectedTab) {
         0 -> {
-            if (page.topSongs.isEmpty()) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("Belum ada lagu populer ditemukan.", color = TextSecondary)
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(vertical = 8.dp)
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    itemsIndexed(
-                        page.topSongs,
-                        key = { idx, s -> "art_song_${idx}_${s.videoId}" }
-                    ) { idx, song ->
-                        SongRow(
-                            song = song,
-                            isPlaying = song.videoId == playbackState.currentSong?.videoId,
-                            isLiked = song.videoId in likedIds,
-                            onClick = { onPlaySong(idx) },
-                            onPlayNext = { onPlayNext(song) },
-                            onAddToQueue = { onAddToQueue(song) },
-                            onToggleLike = { onToggleLike(song) },
-                            onAddToPlaylist = { onAddToPlaylist(song) },
-                            onOpenArtist = { onOpenSongArtist(song) },
-                            isDownloaded = song.videoId in cachedIds,
-                            isDownloading = song.videoId in downloadingIds,
-                            onDownload = { onDownloadSong(song) },
-                            onRemoveDownload = { onRemoveDownload(song) }
-                        )
+                    val officialOnly = !includeMv && !includeLive
+                    ArtistFilterPill(
+                        label = "Lagu Resmi (${page.topSongs.size})",
+                        selected = officialOnly,
+                        onClick = onResetOfficialOnly
+                    )
+                    ArtistFilterPill(
+                        label = "+ MV (${page.musicVideos.size})",
+                        selected = includeMv,
+                        onClick = onToggleMv
+                    )
+                    ArtistFilterPill(
+                        label = "+ Live (${page.livePerformances.size})",
+                        selected = includeLive,
+                        onClick = onToggleLive
+                    )
+                }
+
+                if (songs.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("Belum ada lagu ditemukan untuk filter ini.", color = TextSecondary)
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = 8.dp)
+                    ) {
+                        itemsIndexed(
+                            songs,
+                            key = { idx, s -> "art_song_${idx}_${s.videoId}" }
+                        ) { idx, song ->
+                            SongRow(
+                                song = song,
+                                isPlaying = song.videoId == playbackState.currentSong?.videoId,
+                                isLiked = song.videoId in likedIds,
+                                onClick = { onPlaySong(idx) },
+                                onPlayAfterThis = { onPlayAfterThis(song) },
+                                onPlayNext = { onPlayNext(song) },
+                                onAddToQueue = { onAddToQueue(song) },
+                                isInQueue = song.videoId in removableQueueIds,
+                                onRemoveFromQueue = { onRemoveFromQueue(song) },
+                                onToggleLike = { onToggleLike(song) },
+                                onAddToPlaylist = { onAddToPlaylist(song) },
+                                onOpenArtist = { onOpenSongArtist(song) },
+                                isDownloaded = song.videoId in cachedIds,
+                                isDownloading = song.videoId in downloadingIds,
+                                onDownload = { onDownloadSong(song) },
+                                onRemoveDownload = { onRemoveDownload(song) }
+                            )
+                        }
                     }
                 }
             }
@@ -617,8 +722,33 @@ private fun ArtistTabContent(
 }
 
 @Composable
+private fun ArtistFilterPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = if (selected) AccentCoral else SurfaceElevated,
+        modifier = Modifier
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = Color.White,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+        )
+    }
+}
+
+@Composable
 private fun ArtistHeaderSection(
     page: ArtistPage,
+    hasPlayableSongs: Boolean,
     onPlayAll: () -> Unit,
     onShuffleAll: () -> Unit,
     compact: Boolean = false,
@@ -672,7 +802,7 @@ private fun ArtistHeaderSection(
             )
         }
 
-        if (page.topSongs.isNotEmpty()) {
+        if (hasPlayableSongs) {
             Spacer(Modifier.height(if (compact) 10.dp else 12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),

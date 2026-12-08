@@ -1,31 +1,29 @@
-# ZukaTune v2.3.5 - Release Notes (Android)
+# ZukaTune v3.0 - Release Notes (Android)
 
 **Package:** `com.zukatune.app`
-**Version:** `2.3.5` (`versionCode = 8`)
+**Version:** `3.0` (`versionCode = 9`)
 **Min / Target SDK:** Android 7.0 (API 24) / Android 15 (API 35)
 
-## Yang Baru di v2.3.5
+## Yang Baru di v3.0
 
-- **Identitas & Ikon Aplikasi `ZUKA` Baru:** Paket aplikasi `com.zukatune.app`, `ZukaTuneApp`, database `zukatune.db`, serta pembaruan seluruh aset ikon `ZUKA` meliputi `ic_app_logo.png`, adaptive icon (`ic_launcher_foreground.png`, latar `#151518` pada `ic_launcher_background.xml`, & `ic_launcher_monochrome.png`), legacy mipmap `mdpi`–`xxxhdpi`, fallback artwork `CoilBitmapLoader`, serta `web/icon.png` dan `DesktopIconGenerator`.
-- **Pencarian Terpadu Instan (*Unified Search*):** `InnerTubeClient.searchUnified` dan `InnerTubeParsers.parseUnifiedSearch` menghadirkan hasil pencarian terpadu beserta filter chip `Semua`, `Lagu`, `Artis`, `Album`, dan `Single & EP`, pengayaan diskografi artis secara paralel, serta komponen bersama `AlbumCard` dan `AlbumTracksBottomSheet` di `HomeScreen` maupun `ArtistScreen`.
-- **UI Responsif & Aman Inset Navigasi:** Penambahan `WindowInsets.safeDrawing`, `WindowInsets.displayCutout`, `navigationBarsPadding()`, dan `imePadding()` di `HomeScreen`, `PlayerScreen`, `LyricsScreen`, `ArtistScreen`, serta seluruh `ModalBottomSheet` (`AccountSettingsSheet`, `SongComponents`); dukungan `NavigationRail` pada layar lebar dan tata letak 2-kolom adaptif pada `PlayerScreen` (`BoxWithConstraints`) untuk mode landscape, split-screen, maupun floating window.
-- **Validasi Kelayakan & Pencocokan Lirik Otomatis Lebih Ketat:** `LyricsQueryCleaner.checkAutoLyricsEligibility`, `LyricsMatcher`, dan `LyricsRepository` memfilter remix/edit tidak resmi agar lirik yang salah tidak terpasang otomatis, disertai migrasi Room `MIGRATION_3_4` (versi DB `4`) untuk membersihkan cache lirik otomatis lama sambil tetap menjaga lirik manual dan seluruh data pustaka pengguna.
-- **Peningkatan Keamanan Akun & Penyimpanan Sesi:** Enkripsi cookie Android menggunakan `AndroidKeyStore` (`AES/GCM/NoPadding` di `AndroidAuthCrypto` & `AccountStore`), pembersihan cookie/cache WebView otomatis setelah login maupun logout serta pengecualian folder WebView dari backup (`backup_rules.xml`, `data_extraction_rules.xml`), pengetatan ping tracking HTTPS `youtube.com` di `InnerTubeClient`, serta pengamanan desktop (enkripsi DPAPI `DesktopSecretCrypto`, penghapusan `--remote-allow-origins=*` pada CDP, dan validasi `Host`/`Origin`/`Sec-Fetch-Site` di `DesktopApiServer`).
+- **Kemurnian Antrean Artis & Filter MV / Live (`Batch A`):** `VideoContentClassifier` dan `OfficialAudioResolver` memfilter klip game ritmik / anime pendek (*TV-size*) dari antrean artis agar otomatis memprioritaskan trek studio resmi (`ATV`), memisahkan carousel **Video** dan **Live**, memuat `allSongsBrowseId`, serta menambahkan filter chip `Lagu Resmi / + MV / + Live` pada `ArtistScreen`.
+- **Putar Otomatis ala YouTube Music, Aksi Antrean Fleksibel & Drag-and-Drop (`Batch B`):** Dukungan `QueueMode.ALBUM` (`params = "wAEB"` + afinitas artis dan genre) dengan toggle **Putar Otomatis** (`RadioQueueEngine` & `PlaybackService`), menu `SongActionSheet` (*Putar Setelah Ini, Putar Berikutnya, Tambah ke Antrean, Pindahkan ke Berikutnya, Hapus dari Antrean + Undo, Hapus dari Playlist, Favorit*), serta reorder drag-and-drop (`sh.calvin.reorderable:2.4.3`) di Antrean (`DefaultShuffleOrder`), Playlist Lokal (Room `position`), maupun Album/Playlist Online (sesi pemutaran).
+- **Beranda 5 Mini-Tab Slider, 4 Tab Navigasi (`Saya`), Pengaturan & Favorit Diperluas (`Batch C`):** Navigasi bawah disederhanakan menjadi 4 tab (`Beranda`, `Favorit`, `Playlist`, `Saya`) dengan tombol **Pengaturan** tetap di pojok kanan atas; **Beranda** menghadirkan 5 mini-tab slider (`Beranda` *Terakhir Diputar + Quick Picks + Rekomendasi Hari Ini*, `Artis`, `Album`, `EP`, `Playlist Komunitas` lengkap dengan pratinjau lagu); `AccountSourceSlider` adaptif (`YouTube Music -> Spotify -> Lokal -> Tambahkan Akun +`) bekerja independen di tiap tab, dan **Favorit** mendukung kategori **Lagu**, **Album**, dan **Playlist** (migrasi Room `MIGRATION_4_5` versi DB `5`).
+- **Integrasi Spotify 1-Ketuk (Tanpa Client ID) & Layar Story Recap (`Batch D`):** `SpotifyLoginActivity` terisolasi di `android:process=":login"` dengan penyimpanan terenkripsi `AndroidAuthCrypto` (`SpotifyAccountStore`), klien token TOTP + Spotify Partner GQL/REST clean-room (`SpotifyAuthClient`, `SpotifyHashStore`, `SpotifyApiClient`), serta pencocokan lagu Dice bigram ke `ATV` (`SpotifyTrackMatcher` + cache Room `spotify_track_map`). Pelacakan waktu putar aktif nyata (`>= 10 detik` -> `RecapDao`) ditampilkan di Story UI 5 slide (`RecapScreen`) lengkap dengan soundtrack `ExoPlayer` terisolasi dan ekspor/bagikan PNG 1080×1920 (`RecapShareExporter`).
 
-## Verifikasi Build & Pengujian v2.3.5
+## Verifikasi Build & Pengujian v3.0
 
-- **Unit Test Offline Android (`.\gradlew.bat :app:testDebugUnitTest`):** **92/92** unit test offline di **16** suite aktif (`17` suite XML total) lulus, `0` failure, `0` error (`1` live test dilewati tanpa `-DrunLiveTests=true`).
-- **Unit Test Desktop (`.\gradlew.bat :desktop:test`):** **11/11** unit test di **4** suite (`DesktopApiServerTest`, `DesktopAudioCacheTest`, `DesktopDatabaseTest`, `DesktopGoogleLoginManagerTest`) lulus, `0` failure, `0` error.
-- **Release Build (`.\gradlew.bat :app:assembleRelease --console=plain`):** R8 minification & `lintVitalRelease` bersih (`BUILD SUCCESSFUL`).
+- **Unit Test Offline Android & Core (`.\gradlew :core:test :app:testDebugUnitTest --no-daemon`):** **114/114** unit test aktif di **21** suite XML (`AccountSourceHierarchyTest`, `SpotifyTrackMatcherTest`, `InnerTubeParsersTest`, `AppDatabaseMigrationTest`, `RadioQueueEngineTest`, dll.) lulus, `0` failure, `0` error (`1` live test dilewati tanpa `-DrunLiveTests=true`).
+- **Release Build (`.\gradlew :app:assembleRelease --no-daemon`):** R8 minification (`isMinifyEnabled = true`, `isShrinkResources = true`), `lintVitalRelease`, serta penandatanganan rilis selesai bersih (`BUILD SUCCESSFUL`).
 
-## Artefak Rilis v2.3.5
+## Artefak Rilis v3.0
 
-Checksums: `SHA256SUMS-v2.3.5.txt`
+Checksums: `SHA256SUMS-v3.0.txt`
 
 | File | Ukuran | SHA-256 |
 |---|---|---|
-| ZukaTune-v2.3.5-arm64-v8a-release.apk | 3707601 | 4cf5f241908253ece70651d3a57e30ef02897a3a3e92dc3d6c39ca542cf1d95f |
-| ZukaTune-v2.3.5-armeabi-v7a-release.apk | 3704759 | 15baaf468e16349f79250cdcd8c0f819e8e35af4fd046f35c47bd373e5b1be86 |
-| ZukaTune-v2.3.5-universal-release.apk | 3757674 | 1e444a76f346dcbeec003d5ff46e3520ffeb259bc3897d0b507161b17f87a31a |
+| ZukaTune-v3.0-arm64-v8a-release.apk | 3894885 | 9e70ef5d5c8f5c79adf9632e5f9f6d24e138d2603a1a84f15cefe55d38dd2a28 |
+| ZukaTune-v3.0-armeabi-v7a-release.apk | 3892043 | 9bbeb449e33173fdf200840aa9577ba19e31c1184932599905d0cd9a924c09a2 |
+| ZukaTune-v3.0-universal-release.apk | 3944958 | 44d808b03449c56074d347351f001ce2ae7162acdcfca90f4bc65172a80661e3 |
 
-Catatan: APK ditandatangani dengan debug key (belum ada keystore rilis).
+> **Catatan Signing:** APK v3.0 ditandatangani menggunakan sertifikat rilis khusus (`CN=ZukaTune, OU=Mobile, O=ZukaTune, L=Jakarta, ST=DKI Jakarta, C=ID`, SHA-256: `7f912990529c1d29c9e17ea75cddba518d2bbad17d43b7ab21e63ba7bf77a6f9`). Jika sebelumnya terpasang versi bertanda tangan debug, hapus instalasi versi lama terlebih dahulu sebelum menginstal v3.0.

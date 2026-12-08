@@ -11,8 +11,11 @@ import androidx.media3.common.Timeline
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.zukatune.app.AppContainer
+import com.zukatune.app.QueueRemoval
+import com.zukatune.app.model.ArtistAlbum
 import com.zukatune.app.model.QueueMode
 import com.zukatune.app.model.Song
+import java.util.UUID
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +59,9 @@ class PlayerController(
 
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
+
+    private val _lastRemovedQueueItem = MutableStateFlow<QueueRemoval?>(null)
+    val lastRemovedQueueItem: StateFlow<QueueRemoval?> = _lastRemovedQueueItem.asStateFlow()
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -140,21 +146,50 @@ class PlayerController(
         queue: List<Song> = listOf(song),
         startIndex: Int = 0,
         mode: QueueMode = QueueMode.NON_PLAYLIST_RADIO,
-        shuffle: Boolean = false
+        shuffle: Boolean = false,
+        albumPlaylistId: String? = null,
+        sourceArtistName: String? = null,
+        sourceArtistBrowseId: String? = null
     ) {
         val safeQueue: List<Song>
         val safeIndex: Int
         if (mode == QueueMode.NON_PLAYLIST_RADIO) {
-            safeQueue = listOf(song.copy(isAutoRadio = false))
+            safeQueue = listOf(
+                song.copy(
+                    isAutoRadio = false,
+                    isPriorityNext = false,
+                    queueEntryId = UUID.randomUUID().toString()
+                )
+            )
             safeIndex = 0
         } else {
             val base = if (queue.isEmpty()) listOf(song) else queue
-            safeQueue = base.map { it.copy(isAutoRadio = false) }
+            safeQueue = base.map {
+                it.copy(
+                    isAutoRadio = false,
+                    isPriorityNext = false,
+                    queueEntryId = UUID.randomUUID().toString()
+                )
+            }
             safeIndex = startIndex.coerceIn(0, safeQueue.lastIndex)
         }
 
         val seedSong = safeQueue[safeIndex]
-        container.startQueueSession(mode = mode, seedSong = seedSong)
+        val resolvedArtistName = sourceArtistName?.takeIf { it.isNotBlank() }
+            ?: seedSong.resolvedArtists().firstOrNull()?.name
+            ?: seedSong.artist.takeUnless { it.equals("Unknown Artist", ignoreCase = true) }
+        val resolvedArtistBrowse = sourceArtistBrowseId?.takeIf { it.isNotBlank() }
+            ?: seedSong.artistBrowseId
+            ?: seedSong.artists.firstNotNullOfOrNull { it.browseId }
+
+        _lastRemovedQueueItem.value = null
+        container.startQueueSession(
+            mode = mode,
+            seedSong = seedSong,
+            albumPlaylistId = albumPlaylistId,
+            sourceArtistName = resolvedArtistName,
+            sourceArtistBrowseId = resolvedArtistBrowse
+        )
 
         _state.update {
             it.copy(
@@ -170,9 +205,7 @@ class PlayerController(
         }
 
         withController { controller ->
-            if (shuffle) {
-                controller.shuffleModeEnabled = true
-            }
+            controller.shuffleModeEnabled = shuffle
             val items = safeQueue.map(MediaItemMapper::toMediaItem)
             controller.setMediaItems(items, safeIndex, 0L)
             controller.prepare()
@@ -180,33 +213,216 @@ class PlayerController(
         }
     }
 
-    fun addToQueue(song: Song) {
-        val manualSong = song.copy(isAutoRadio = false)
+    fun playAlbum(
+        album: ArtistAlbum,
+        songs: List<Song>,
+        startIndex: Int = 0,
+        shuffle: Boolean = false
+    ) {
+        if (songs.isEmpty()) return
+        val safeIdx = startIndex.coerceIn(0, songs.lastIndex)
+        playSong(
+            song = songs[safeIdx],
+            queue = songs,
+            startIndex = safeIdx,
+            mode = QueueMode.ALBUM,
+            shuffle = shuffle,
+            albumPlaylistId = album.playlistId,
+            sourceArtistName = album.artistName
+        )
+    }
+
+    fun playAfterThis(song: Song) {
+        val manualSong = song.copy(
+            isAutoRadio = false,
+            isPriorityNext = true,
+            queueEntryId = UUID.randomUUID().toString()
+        )
         withController { controller ->
             if (controller.mediaItemCount == 0) {
                 playSong(manualSong, mode = QueueMode.NON_PLAYLIST_RADIO)
             } else {
-                val currentQueue = readControllerQueue(controller)
-                val insertIdx = RadioQueueEngine.findManualInsertIndex(
-                    queue = currentQueue,
-                    currentIndex = controller.currentMediaItemIndex
-                ).coerceIn(0, controller.mediaItemCount)
-                controller.addMediaItem(insertIdx, MediaItemMapper.toMediaItem(manualSong))
+                val bridge = container.playbackQueueBridge
+                if (bridge != null) {
+                    bridge.insertAfterCurrent(listOf(manualSong))
+                } else {
+                    val insertIdx = RadioQueueEngine.findAfterCurrentInsertIndex(
+                        readControllerQueue(controller),
+                        controller.currentMediaItemIndex
+                    )
+                    controller.addMediaItem(insertIdx, MediaItemMapper.toMediaItem(manualSong))
+                }
+                syncFromPlayer()
+            }
+        }
+    }
+
+    fun addToQueue(song: Song) {
+        val manualSong = song.copy(
+            isAutoRadio = false,
+            isPriorityNext = false,
+            queueEntryId = UUID.randomUUID().toString()
+        )
+        withController { controller ->
+            if (controller.mediaItemCount == 0) {
+                playSong(manualSong, mode = QueueMode.NON_PLAYLIST_RADIO)
+            } else {
+                val bridge = container.playbackQueueBridge
+                if (bridge != null) {
+                    bridge.appendManual(listOf(manualSong))
+                } else {
+                    val currentQueue = readControllerQueue(controller)
+                    val insertIdx = RadioQueueEngine.findManualInsertIndex(
+                        queue = currentQueue,
+                        currentIndex = controller.currentMediaItemIndex
+                    ).coerceIn(0, controller.mediaItemCount)
+                    controller.addMediaItem(insertIdx, MediaItemMapper.toMediaItem(manualSong))
+                }
                 syncFromPlayer()
             }
         }
     }
 
     fun playNext(song: Song) {
-        val manualSong = song.copy(isAutoRadio = false)
+        val manualSong = song.copy(
+            isAutoRadio = false,
+            isPriorityNext = true,
+            queueEntryId = UUID.randomUUID().toString()
+        )
         withController { controller ->
             if (controller.mediaItemCount == 0) {
                 playSong(manualSong, mode = QueueMode.NON_PLAYLIST_RADIO)
             } else {
-                val insertIdx = (controller.currentMediaItemIndex + 1).coerceAtMost(controller.mediaItemCount)
-                controller.addMediaItem(insertIdx, MediaItemMapper.toMediaItem(manualSong))
+                val bridge = container.playbackQueueBridge
+                if (bridge != null) {
+                    bridge.insertPriorityNext(listOf(manualSong))
+                } else {
+                    val insertIdx = RadioQueueEngine.findPriorityNextInsertIndex(
+                        readControllerQueue(controller),
+                        controller.currentMediaItemIndex
+                    )
+                    controller.addMediaItem(insertIdx, MediaItemMapper.toMediaItem(manualSong))
+                }
                 syncFromPlayer()
             }
+        }
+    }
+
+    fun playCollectionAfterThis(
+        songs: List<Song>,
+        modeIfEmpty: QueueMode = QueueMode.PLAYLIST,
+        albumPlaylistId: String? = null,
+        sourceArtistName: String? = null
+    ) {
+        if (songs.isEmpty()) return
+        val prepared = songs.map {
+            it.copy(
+                isAutoRadio = false,
+                isPriorityNext = true,
+                queueEntryId = UUID.randomUUID().toString()
+            )
+        }
+        withController { controller ->
+            if (controller.mediaItemCount == 0) {
+                playSong(
+                    song = prepared.first(),
+                    queue = prepared,
+                    startIndex = 0,
+                    mode = modeIfEmpty,
+                    albumPlaylistId = albumPlaylistId,
+                    sourceArtistName = sourceArtistName
+                )
+            } else {
+                val bridge = container.playbackQueueBridge
+                if (bridge != null) {
+                    bridge.insertAfterCurrent(prepared)
+                } else {
+                    val insertIdx = RadioQueueEngine.findAfterCurrentInsertIndex(
+                        readControllerQueue(controller),
+                        controller.currentMediaItemIndex
+                    )
+                    controller.addMediaItems(insertIdx, prepared.map(MediaItemMapper::toMediaItem))
+                }
+                syncFromPlayer()
+            }
+        }
+    }
+
+    fun addCollectionToQueue(
+        songs: List<Song>,
+        modeIfEmpty: QueueMode = QueueMode.PLAYLIST,
+        albumPlaylistId: String? = null,
+        sourceArtistName: String? = null
+    ) {
+        if (songs.isEmpty()) return
+        val prepared = songs.map {
+            it.copy(
+                isAutoRadio = false,
+                isPriorityNext = false,
+                queueEntryId = UUID.randomUUID().toString()
+            )
+        }
+        withController { controller ->
+            if (controller.mediaItemCount == 0) {
+                playSong(
+                    song = prepared.first(),
+                    queue = prepared,
+                    startIndex = 0,
+                    mode = modeIfEmpty,
+                    albumPlaylistId = albumPlaylistId,
+                    sourceArtistName = sourceArtistName
+                )
+            } else {
+                val bridge = container.playbackQueueBridge
+                if (bridge != null) {
+                    bridge.appendManual(prepared)
+                } else {
+                    val insertIdx = RadioQueueEngine.findManualInsertIndex(
+                        readControllerQueue(controller),
+                        controller.currentMediaItemIndex
+                    ).coerceIn(0, controller.mediaItemCount)
+                    controller.addMediaItems(insertIdx, prepared.map(MediaItemMapper::toMediaItem))
+                }
+                syncFromPlayer()
+            }
+        }
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        withController { controller ->
+            val currentIdx = controller.currentMediaItemIndex
+            if (fromIndex !in 0 until controller.mediaItemCount ||
+                toIndex !in 0 until controller.mediaItemCount ||
+                fromIndex == toIndex ||
+                fromIndex == currentIdx ||
+                toIndex == currentIdx
+            ) {
+                return@withController
+            }
+            val bridge = container.playbackQueueBridge
+            if (bridge != null) {
+                bridge.moveItem(fromIndex, toIndex)
+            } else {
+                controller.moveMediaItem(fromIndex, toIndex)
+            }
+            syncFromPlayer()
+        }
+    }
+
+    fun moveQueueItemToNext(fromIndex: Int) {
+        withController { controller ->
+            val currentIdx = controller.currentMediaItemIndex
+            if (fromIndex !in 0 until controller.mediaItemCount || fromIndex == currentIdx) {
+                return@withController
+            }
+            val bridge = container.playbackQueueBridge
+            if (bridge != null) {
+                bridge.moveItemToNext(fromIndex)
+            } else {
+                val dest = if (fromIndex < currentIdx) currentIdx else (currentIdx + 1).coerceAtMost(controller.mediaItemCount - 1)
+                if (fromIndex != dest) controller.moveMediaItem(fromIndex, dest)
+            }
+            syncFromPlayer()
         }
     }
 
@@ -223,11 +439,55 @@ class PlayerController(
 
     fun removeFromQueue(index: Int) {
         withController { controller ->
-            if (index in 0 until controller.mediaItemCount) {
-                controller.removeMediaItem(index)
+            val currentIdx = controller.currentMediaItemIndex
+            if (index in 0 until controller.mediaItemCount && index != currentIdx) {
+                val bridge = container.playbackQueueBridge
+                val removed = if (bridge != null) {
+                    bridge.removeItemAt(index)
+                } else {
+                    val song = MediaItemMapper.toSong(controller.getMediaItemAt(index))
+                    controller.removeMediaItem(index)
+                    QueueRemoval(song = song, index = index)
+                }
+                if (removed != null) {
+                    _lastRemovedQueueItem.value = removed
+                }
                 syncFromPlayer()
             }
         }
+    }
+
+    fun removeFromQueueByVideoId(videoId: String) {
+        if (videoId.isBlank()) return
+        withController { controller ->
+            val currentIdx = controller.currentMediaItemIndex
+            val queue = readControllerQueue(controller)
+            // Prefer removing an upcoming match first; fall back to any non-current match
+            val targetIdx = ((currentIdx + 1).coerceAtLeast(0) until queue.size)
+                .firstOrNull { queue[it].videoId == videoId }
+                ?: queue.indices.firstOrNull { it != currentIdx && queue[it].videoId == videoId }
+                ?: return@withController
+            removeFromQueue(targetIdx)
+        }
+    }
+
+    fun undoRemoveFromQueue() {
+        val removal = _lastRemovedQueueItem.value ?: return
+        _lastRemovedQueueItem.value = null
+        withController { controller ->
+            val bridge = container.playbackQueueBridge
+            if (bridge != null) {
+                bridge.restoreRemovedItem(removal)
+            } else {
+                val targetIdx = removal.index.coerceIn(0, controller.mediaItemCount)
+                controller.addMediaItem(targetIdx, MediaItemMapper.toMediaItem(removal.song))
+            }
+            syncFromPlayer()
+        }
+    }
+
+    fun dismissUndoRemoval() {
+        _lastRemovedQueueItem.value = null
     }
 
     fun togglePlayPause() {
@@ -239,6 +499,20 @@ class PlayerController(
                     controller.prepare()
                 }
                 controller.play()
+            }
+        }
+    }
+
+    fun setPlaying(play: Boolean) {
+        withController { controller ->
+            if (play) {
+                if (controller.mediaItemCount == 0) return@withController
+                if (controller.playbackState == Player.STATE_IDLE || controller.playbackState == Player.STATE_ENDED) {
+                    controller.prepare()
+                }
+                controller.play()
+            } else {
+                controller.pause()
             }
         }
     }

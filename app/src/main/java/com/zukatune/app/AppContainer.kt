@@ -12,10 +12,12 @@ import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.SimpleCache
 import com.zukatune.app.data.stream.AdjustableCacheEvictor
 import com.zukatune.app.data.auth.AccountStore
+import com.zukatune.app.data.auth.SpotifyAccountStore
 import com.zukatune.app.data.db.AppDatabase
 import com.zukatune.app.data.db.LyricsCacheEntity
 import com.zukatune.app.data.db.LyricsDao
 import com.zukatune.app.data.db.SongEntity
+import com.zukatune.app.data.db.SpotifyTrackMapEntity
 import com.zukatune.app.data.stream.SongDownloader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -29,11 +31,16 @@ import com.zukatune.app.data.lyrics.LyricsRepository
 import com.zukatune.app.data.lyrics.SimpMusicProvider
 import com.zukatune.app.data.lyrics.YouTubeMusicLyricsProvider
 import com.zukatune.app.data.network.NetworkClient
+import com.zukatune.app.data.spotify.SpotifyApiClient
+import com.zukatune.app.data.spotify.SpotifyAuthClient
+import com.zukatune.app.data.spotify.SpotifyHashStore
+import com.zukatune.app.data.spotify.SpotifyTrackMatcher
 import com.zukatune.app.data.stream.StreamResolver
 import com.zukatune.app.model.AudioQuality
 import com.zukatune.app.model.QueueMode
 import com.zukatune.app.model.Song
 import com.zukatune.app.playback.CoilBitmapLoader
+import com.zukatune.app.playback.OfficialAudioResolver
 import com.zukatune.app.playback.PlayerController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,8 +54,28 @@ import java.util.concurrent.atomic.AtomicLong
 data class QueueSession(
     val sessionId: Long = 0L,
     val mode: QueueMode = QueueMode.NON_PLAYLIST_RADIO,
-    val seedSong: Song? = null
+    val seedSong: Song? = null,
+    val albumPlaylistId: String? = null,
+    val sourceArtistName: String? = null,
+    val sourceArtistBrowseId: String? = null
 )
+
+data class QueueRemoval(
+    val song: Song,
+    val index: Int,
+    val removedAtMs: Long = System.currentTimeMillis()
+)
+
+interface PlaybackQueueBridge {
+    fun insertAfterCurrent(songs: List<Song>)
+    fun insertPriorityNext(songs: List<Song>)
+    fun appendManual(songs: List<Song>)
+    fun moveItem(fromIndex: Int, toIndex: Int)
+    fun moveItemToNext(fromIndex: Int)
+    fun removeItemAt(index: Int): QueueRemoval?
+    fun restoreRemovedItem(removal: QueueRemoval): Boolean
+    fun clearUpcomingAutoRadio()
+}
 
 /**
  * Manual Dependency Injection container — zero reflection, zero codegen DI overhead.
@@ -73,6 +100,29 @@ class AppContainer(context: Context) {
     )
     val ytHistorySyncEnabled: StateFlow<Boolean> = _ytHistorySyncEnabled.asStateFlow()
 
+    private val _artistIncludeMv = MutableStateFlow(
+        prefs.getBoolean(KEY_ARTIST_INCLUDE_MV, false)
+    )
+    val artistIncludeMv: StateFlow<Boolean> = _artistIncludeMv.asStateFlow()
+
+    private val _artistIncludeLive = MutableStateFlow(
+        prefs.getBoolean(KEY_ARTIST_INCLUDE_LIVE, false)
+    )
+    val artistIncludeLive: StateFlow<Boolean> = _artistIncludeLive.asStateFlow()
+
+    private val _preferOfficialAudio = MutableStateFlow(
+        prefs.getBoolean(KEY_PREFER_OFFICIAL_AUDIO, true)
+    )
+    val preferOfficialAudio: StateFlow<Boolean> = _preferOfficialAudio.asStateFlow()
+
+    private val _autoplayEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_AUTOPLAY_ENABLED, true)
+    )
+    val autoplayEnabled: StateFlow<Boolean> = _autoplayEnabled.asStateFlow()
+
+    @Volatile
+    var playbackQueueBridge: PlaybackQueueBridge? = null
+
     private val _authSessionExpired = MutableStateFlow(false)
     val authSessionExpired: StateFlow<Boolean> = _authSessionExpired.asStateFlow()
 
@@ -84,6 +134,7 @@ class AppContainer(context: Context) {
     val queueSession: StateFlow<QueueSession> = _queueSession.asStateFlow()
 
     val accountStore: AccountStore by lazy { AccountStore(appContext) }
+    val spotifyAccountStore: SpotifyAccountStore by lazy { SpotifyAccountStore(appContext) }
 
     val database: AppDatabase by lazy { AppDatabase.build(appContext) }
 
@@ -273,6 +324,42 @@ class AppContainer(context: Context) {
         LyricsEnhancerRepository(appContext, extraDao = database.lyricsExtraDao())
     }
 
+    val officialAudioResolver: OfficialAudioResolver by lazy {
+        OfficialAudioResolver(innerTube = innerTube)
+    }
+
+    val spotifyAuthClient: SpotifyAuthClient by lazy {
+        SpotifyAuthClient(NetworkClient.okHttpClient)
+    }
+
+    val spotifyHashStore: SpotifyHashStore by lazy { SpotifyHashStore() }
+
+    val spotifyApiClient: SpotifyApiClient by lazy {
+        SpotifyApiClient(
+            authClient = spotifyAuthClient,
+            hashStore = spotifyHashStore,
+            httpClient = NetworkClient.okHttpClient,
+            credentialsProvider = { spotifyAccountStore.currentCredentials() }
+        )
+    }
+
+    val spotifyTrackMatcher: SpotifyTrackMatcher by lazy {
+        SpotifyTrackMatcher(
+            searchSongs = { query -> innerTube.searchSongs(query) },
+            readCachedVideoId = { spotifyId -> database.spotifyTrackMapDao().get(spotifyId)?.videoId },
+            writeCachedVideoId = { spotifyId, videoId, score ->
+                database.spotifyTrackMapDao().upsert(
+                    SpotifyTrackMapEntity(
+                        spotifyTrackId = spotifyId,
+                        videoId = videoId,
+                        matchScore = score,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                )
+            }
+        )
+    }
+
     val playerController: PlayerController by lazy { PlayerController(appContext, this) }
 
     private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -313,11 +400,20 @@ class AppContainer(context: Context) {
     fun getRememberedLyricsBrowseId(videoId: String): String? =
         synchronized(lyricsBrowseIdCache) { lyricsBrowseIdCache.get(videoId) }
 
-    fun startQueueSession(mode: QueueMode, seedSong: Song?): QueueSession {
+    fun startQueueSession(
+        mode: QueueMode,
+        seedSong: Song?,
+        albumPlaylistId: String? = null,
+        sourceArtistName: String? = null,
+        sourceArtistBrowseId: String? = null
+    ): QueueSession {
         val next = QueueSession(
             sessionId = sessionCounter.incrementAndGet(),
             mode = mode,
-            seedSong = seedSong
+            seedSong = seedSong,
+            albumPlaylistId = albumPlaylistId?.takeIf { it.isNotBlank() },
+            sourceArtistName = sourceArtistName?.takeIf { it.isNotBlank() },
+            sourceArtistBrowseId = sourceArtistBrowseId?.takeIf { it.isNotBlank() }
         )
         _queueSession.value = next
         return next
@@ -361,6 +457,26 @@ class AppContainer(context: Context) {
         prefs.edit().putBoolean(KEY_YT_HISTORY_SYNC, enabled).apply()
     }
 
+    fun setArtistIncludeMv(enabled: Boolean) {
+        _artistIncludeMv.value = enabled
+        prefs.edit().putBoolean(KEY_ARTIST_INCLUDE_MV, enabled).apply()
+    }
+
+    fun setArtistIncludeLive(enabled: Boolean) {
+        _artistIncludeLive.value = enabled
+        prefs.edit().putBoolean(KEY_ARTIST_INCLUDE_LIVE, enabled).apply()
+    }
+
+    fun setPreferOfficialAudio(enabled: Boolean) {
+        _preferOfficialAudio.value = enabled
+        prefs.edit().putBoolean(KEY_PREFER_OFFICIAL_AUDIO, enabled).apply()
+    }
+
+    fun setAutoplayEnabled(enabled: Boolean) {
+        _autoplayEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_AUTOPLAY_ENABLED, enabled).apply()
+    }
+
     fun markAuthSessionExpired() {
         if (accountStore.isLoggedIn) {
             _authSessionExpired.value = true
@@ -375,6 +491,10 @@ class AppContainer(context: Context) {
         private const val KEY_AUDIO_QUALITY = "audio_quality"
         private const val KEY_NOTIFICATION_LYRICS = "notification_lyrics_enabled"
         private const val KEY_YT_HISTORY_SYNC = "yt_history_sync_enabled"
+        private const val KEY_ARTIST_INCLUDE_MV = "artist_include_mv"
+        private const val KEY_ARTIST_INCLUDE_LIVE = "artist_include_live"
+        private const val KEY_PREFER_OFFICIAL_AUDIO = "prefer_official_audio"
+        private const val KEY_AUTOPLAY_ENABLED = "autoplay_enabled"
         private const val KEY_CACHE_LIMIT_MB = "audio_cache_limit_mb"
         const val DEFAULT_CACHE_LIMIT_MB = 500
         val CACHE_LIMIT_OPTIONS_MB = listOf(100, 250, 500, 1024, 2048, 5120)

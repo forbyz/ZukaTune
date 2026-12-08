@@ -434,4 +434,54 @@ class RadioQueueEngineTest {
         assertFalse(RadioQueueEngine.isSeedPlaylistCompatible(jrockSeed, "EDM Festival Workout", "KANA-BOON"))
         assertFalse(RadioQueueEngine.isSeedPlaylistCompatible(jrockSeed, "Viral TikTok Mix", "KANA-BOON"))
     }
+
+    @Test
+    fun `insert index helpers preserve LIFO Play After This, FIFO Play Next, and manual before auto-radio`() {
+        val queue = listOf(
+            song("cur", "Active Song", "Artist", isAutoRadio = false),
+            song("p1", "Next Priority 1", "Artist", isAutoRadio = false).copy(isPriorityNext = true),
+            song("p2", "Next Priority 2", "Artist", isAutoRadio = false).copy(isPriorityNext = true),
+            song("alb3", "Album Remaining Track", "Artist", isAutoRadio = false),
+            song("rad1", "Auto Radio Track", "Other", isAutoRadio = true)
+        )
+
+        assertEquals(1, RadioQueueEngine.findAfterCurrentInsertIndex(queue, currentIndex = 0))
+        assertEquals(3, RadioQueueEngine.findPriorityNextInsertIndex(queue, currentIndex = 0))
+        assertEquals(4, RadioQueueEngine.findManualInsertIndex(queue, currentIndex = 0))
+    }
+
+    @Test
+    fun `autoplay filters rhythm game clips and boosts preferred album artist affinity`() {
+        val seed = song("ag0", "Scarlet Sky", "Afterglow", 250)
+        val outroCollab = song("ag_outro", "Tied Collab", "Featured Guest", 210)
+        val candidates = listOf(
+            RadioCandidate(
+                song("clip_garupa", "Hey-day Capriccio [Garupa EXPERT Full Combo]", "Afterglow", 110),
+                CandidateSource.SEED_RADIO_INITIAL,
+                0
+            ),
+            RadioCandidate(
+                song("other_band", "Some Neutral Rock Track", "Generic Rock Band", 230),
+                CandidateSource.SEED_RADIO_INITIAL,
+                0
+            ),
+            RadioCandidate(
+                song("ag_official", "Hey-day Capriccio", "Afterglow", 246),
+                CandidateSource.SEED_RADIO_INITIAL,
+                1
+            )
+        )
+
+        val picked = RadioQueueEngine.selectNextBatchFromCandidates(
+            seedSong = seed,
+            lastTrack = outroCollab,
+            candidates = candidates,
+            existingQueue = listOf(seed, outroCollab),
+            maxCount = 5,
+            preferredArtistName = "Afterglow"
+        )
+
+        assertFalse("Garupa clip must be filtered from Autoplay", picked.any { it.videoId == "clip_garupa" })
+        assertEquals("ag_official", picked.firstOrNull()?.videoId)
+    }
 }

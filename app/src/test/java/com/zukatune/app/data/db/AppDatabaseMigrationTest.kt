@@ -97,4 +97,41 @@ class AppDatabaseMigrationTest {
         assertFalse("Must never delete user playlists", joined.contains("delete from playlists"))
         assertFalse("Must never delete playlist_songs", joined.contains("delete from playlist_songs"))
     }
+
+    @Test
+    fun `MIGRATION_4_5 upgrades library and creates v3 recap and spotify tables non-destructively`() {
+        val executedSql = mutableListOf<String>()
+        val fakeDb = Proxy.newProxyInstance(
+            SupportSQLiteDatabase::class.java.classLoader,
+            arrayOf(SupportSQLiteDatabase::class.java)
+        ) { _, method, args ->
+            if (method.name == "execSQL" && args != null && args.isNotEmpty()) {
+                executedSql.add(args[0].toString().trim())
+            }
+            when (method.returnType) {
+                Boolean::class.javaPrimitiveType -> false
+                Int::class.javaPrimitiveType -> 0
+                Long::class.javaPrimitiveType -> 0L
+                else -> null
+            }
+        } as SupportSQLiteDatabase
+
+        assertEquals(4, AppDatabase.MIGRATION_4_5.startVersion)
+        assertEquals(5, AppDatabase.MIGRATION_4_5.endVersion)
+
+        AppDatabase.MIGRATION_4_5.migrate(fakeDb)
+
+        val joined = executedSql.joinToString("\n").lowercase()
+        assertTrue(executedSql.any { it.equals("ALTER TABLE playlist_songs ADD COLUMN position INTEGER NOT NULL DEFAULT 0", ignoreCase = true) })
+        assertTrue(executedSql.any { it.equals("ALTER TABLE playlists ADD COLUMN isFavorite INTEGER NOT NULL DEFAULT 0", ignoreCase = true) })
+        assertTrue(joined.contains("create table if not exists favorite_albums"))
+        assertTrue(joined.contains("create table if not exists favorite_remote_playlists"))
+        assertTrue(joined.contains("create table if not exists play_events"))
+        assertTrue(joined.contains("create index if not exists index_play_events_timestampms"))
+        assertTrue(joined.contains("create index if not exists index_play_events_videoid"))
+        assertTrue(joined.contains("create table if not exists spotify_track_map"))
+        assertFalse("Must never drop tables", joined.contains("drop table"))
+        assertFalse("Must never delete user songs", joined.contains("delete from songs"))
+        assertFalse("Must never delete user playlists", joined.contains("delete from playlists"))
+    }
 }

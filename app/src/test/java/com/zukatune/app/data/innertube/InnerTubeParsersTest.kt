@@ -1,6 +1,9 @@
 package com.zukatune.app.data.innertube
 
 import com.zukatune.app.data.network.NetworkClient
+import com.zukatune.app.model.ArtistMediaFilter
+import com.zukatune.app.model.ContentCategory
+import com.zukatune.app.model.MusicVideoType
 import com.zukatune.app.model.ReleaseType
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
@@ -1475,5 +1478,419 @@ class InnerTubeParsersTest {
         assertEquals("1.2M monthly listeners", pageWithShelfFallback.monthlyAudience)
         assertEquals("12,345 views", pageWithShelfFallback.views)
         assertEquals("Shelf biography fallback", pageWithShelfFallback.description)
+    }
+
+    @Test
+    fun `parseArtistPage separates Videos and Live carousels, blocks rhythm game clips, and extracts allSongsBrowseId`() {
+        val afterglowJson = """
+            {
+              "header": {
+                "musicImmersiveHeaderRenderer": {
+                  "title": { "runs": [{ "text": "Afterglow" }] }
+                }
+              },
+              "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "sectionListRenderer": {
+                          "contents": [
+                            {
+                              "musicShelfRenderer": {
+                                "title": { "runs": [{ "text": "Songs" }] },
+                                "bottomEndpoint": {
+                                  "browseEndpoint": {
+                                    "browseId": "VLOLAK5uy_afterglow_songs",
+                                    "params": "ggMPOg1uX2FmdGVyZ2xvdw%3D%3D"
+                                  }
+                                },
+                                "contents": [
+                                  {
+                                    "musicResponsiveListItemRenderer": {
+                                      "playlistItemData": { "videoId": "atv_scarlet" },
+                                      "overlay": {
+                                        "musicItemThumbnailOverlayRenderer": {
+                                          "content": {
+                                            "musicPlayButtonRenderer": {
+                                              "playNavigationEndpoint": {
+                                                "watchEndpoint": {
+                                                  "videoId": "atv_scarlet",
+                                                  "watchEndpointMusicSupportedConfigs": {
+                                                    "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_ATV" }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      },
+                                      "flexColumns": [
+                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Scarlet Sky" }] } } },
+                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Afterglow" }, { "text": " • " }, { "text": "4:11" }] } } }
+                                      ]
+                                    }
+                                  },
+                                  {
+                                    "musicResponsiveListItemRenderer": {
+                                      "playlistItemData": { "videoId": "game_clip_1" },
+                                      "flexColumns": [
+                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Scarlet Sky [Garupa EXPERT Full Combo]" }] } } },
+                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Afterglow" }, { "text": " • " }, { "text": "1:50" }] } } }
+                                      ]
+                                    }
+                                  }
+                                ]
+                              }
+                            },
+                            {
+                              "musicCarouselShelfRenderer": {
+                                "header": {
+                                  "musicCarouselShelfBasicHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "Videos" }] }
+                                  }
+                                },
+                                "contents": [
+                                  {
+                                    "musicTwoRowItemRenderer": {
+                                      "title": { "runs": [{ "text": "Scarlet Sky (Official Music Video)" }] },
+                                      "subtitle": { "runs": [{ "text": "Afterglow" }] },
+                                      "navigationEndpoint": {
+                                        "watchEndpoint": {
+                                          "videoId": "omv_scarlet",
+                                          "watchEndpointMusicSupportedConfigs": {
+                                            "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_OMV" }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "musicTwoRowItemRenderer": {
+                                      "title": { "runs": [{ "text": "BanG Dream! Garupa Gameplay Clip" }] },
+                                      "subtitle": { "runs": [{ "text": "Afterglow" }] },
+                                      "navigationEndpoint": {
+                                        "watchEndpoint": {
+                                          "videoId": "ugc_garupa",
+                                          "watchEndpointMusicSupportedConfigs": {
+                                            "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_UGC" }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                ]
+                              }
+                            },
+                            {
+                              "musicCarouselShelfRenderer": {
+                                "header": {
+                                  "musicCarouselShelfBasicHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "Live performances" }] }
+                                  }
+                                },
+                                "contents": [
+                                  {
+                                    "musicTwoRowItemRenderer": {
+                                      "title": { "runs": [{ "text": "Y.O.L.O!!!!! (Live)" }] },
+                                      "subtitle": { "runs": [{ "text": "Afterglow" }] },
+                                      "navigationEndpoint": { "watchEndpoint": { "videoId": "live_yolo" } }
+                                    }
+                                  }
+                                ]
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val page = InnerTubeParsers.parseArtistPage(
+            NetworkClient.json.parseToJsonElement(afterglowJson).jsonObject,
+            fallbackBrowseId = "UC_AFTERGLOW"
+        )
+        assertEquals("VLOLAK5uy_afterglow_songs", page.allSongsBrowseId)
+        assertEquals("ggMPOg1uX2FmdGVyZ2xvdw%3D%3D", page.allSongsParams)
+        assertEquals(listOf("atv_scarlet"), page.topSongs.map { it.videoId })
+        assertEquals(MusicVideoType.ATV, page.topSongs[0].musicVideoType)
+        assertEquals(listOf("omv_scarlet"), page.musicVideos.map { it.videoId })
+        assertEquals(listOf("live_yolo"), page.livePerformances.map { it.videoId })
+        assertEquals(3, page.songsForFilter(ArtistMediaFilter(includeMv = true, includeLive = true)).size)
+    }
+
+    @Test
+    fun `parseNextResult extracts ATV counterpartVideoId from playlistPanelVideoWrapperRenderer`() {
+        val nextWrappedJson = """
+            {
+              "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                  "tabbedRenderer": {
+                    "watchNextTabbedResultsRenderer": {
+                      "tabs": [{
+                        "tabRenderer": {
+                          "content": {
+                            "musicQueueRenderer": {
+                              "content": {
+                                "playlistPanelRenderer": {
+                                  "contents": [{
+                                    "playlistPanelVideoWrapperRenderer": {
+                                      "primaryRenderer": {
+                                        "playlistPanelVideoRenderer": {
+                                          "videoId": "omv_main_1",
+                                          "title": { "runs": [{ "text": "Scarlet Sky (MV)" }] },
+                                          "shortBylineText": { "runs": [{ "text": "Afterglow" }] },
+                                          "navigationEndpoint": {
+                                            "watchEndpoint": {
+                                              "videoId": "omv_main_1",
+                                              "watchEndpointMusicSupportedConfigs": {
+                                                "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_OMV" }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      },
+                                      "counterpart": [{
+                                        "counterpartRenderer": {
+                                          "playlistPanelVideoRenderer": {
+                                            "videoId": "atv_cp_1",
+                                            "title": { "runs": [{ "text": "Scarlet Sky" }] },
+                                            "shortBylineText": { "runs": [{ "text": "Afterglow" }] },
+                                            "navigationEndpoint": {
+                                              "watchEndpoint": {
+                                                "videoId": "atv_cp_1",
+                                                "watchEndpointMusicSupportedConfigs": {
+                                                  "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_ATV" }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }]
+                                    }
+                                  }]
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }]
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val result = InnerTubeParsers.parseNextResult(
+            NetworkClient.json.parseToJsonElement(nextWrappedJson).jsonObject
+        )
+        assertEquals(1, result.songs.size)
+        assertEquals("omv_main_1", result.songs[0].videoId)
+        assertEquals(MusicVideoType.OMV, result.songs[0].musicVideoType)
+        assertEquals(ContentCategory.MUSIC_VIDEO, result.songs[0].contentCategory)
+        assertEquals("atv_cp_1", result.songs[0].counterpartVideoId)
+    }
+
+    @Test
+    fun `parseHomeFeed splits quick picks, today recommendations, artists, albums, EPs, and community playlists`() {
+        val homeJson = """
+            {
+              "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "sectionListRenderer": {
+                          "contents": [
+                            {
+                              "musicCarouselShelfRenderer": {
+                                "header": {
+                                  "musicCarouselShelfBasicHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "Quick picks" }] }
+                                  }
+                                },
+                                "contents": [{
+                                  "musicResponsiveListItemRenderer": {
+                                    "playlistItemData": { "videoId": "qp_1" },
+                                    "flexColumns": [
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Yoru ni Kakeru" }] } } },
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "YOASOBI", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_YOASOBI" } } }] } } }
+                                    ]
+                                  }
+                                }]
+                              }
+                            },
+                            {
+                              "musicCarouselShelfRenderer": {
+                                "header": {
+                                  "musicCarouselShelfBasicHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "Recommended for today" }] }
+                                  }
+                                },
+                                "contents": [
+                                  {
+                                    "musicResponsiveListItemRenderer": {
+                                      "playlistItemData": { "videoId": "rec_1" },
+                                      "flexColumns": [
+                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Idol" }] } } },
+                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "YOASOBI" }] } } }
+                                      ]
+                                    }
+                                  },
+                                  {
+                                    "musicTwoRowItemRenderer": {
+                                      "title": { "runs": [{ "text": "Aimer" }] },
+                                      "subtitle": { "runs": [{ "text": "2.4M subscribers" }] },
+                                      "navigationEndpoint": {
+                                        "browseEndpoint": {
+                                          "browseId": "UC_AIMER",
+                                          "browseEndpointContextSupportedConfigs": {
+                                            "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                ]
+                              }
+                            },
+                            {
+                              "musicCarouselShelfRenderer": {
+                                "header": {
+                                  "musicCarouselShelfBasicHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "Albums & Singles" }] }
+                                  }
+                                },
+                                "contents": [
+                                  {
+                                    "musicTwoRowItemRenderer": {
+                                      "title": { "runs": [{ "text": "THE BOOK" }] },
+                                      "subtitle": { "runs": [{ "text": "Album" }, { "text": " • " }, { "text": "YOASOBI" }, { "text": " • " }, { "text": "2021" }] },
+                                      "navigationEndpoint": {
+                                        "browseEndpoint": {
+                                          "browseId": "MPREb_book",
+                                          "browseEndpointContextSupportedConfigs": {
+                                            "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "musicTwoRowItemRenderer": {
+                                      "title": { "runs": [{ "text": "Hajimete no - EP" }] },
+                                      "subtitle": { "runs": [{ "text": "EP" }, { "text": " • " }, { "text": "YOASOBI" }, { "text": " • " }, { "text": "2023" }] },
+                                      "navigationEndpoint": {
+                                        "browseEndpoint": {
+                                          "browseId": "MPREb_ep",
+                                          "browseEndpointContextSupportedConfigs": {
+                                            "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                ]
+                              }
+                            },
+                            {
+                              "musicCarouselShelfRenderer": {
+                                "header": {
+                                  "musicCarouselShelfBasicHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "Curated Collections" }] }
+                                  }
+                                },
+                                "contents": [
+                                  {
+                                    "musicTwoRowItemRenderer": {
+                                      "title": { "runs": [{ "text": "Anime Lofi Beats" }] },
+                                      "subtitle": { "runs": [{ "text": "Community" }] },
+                                      "navigationEndpoint": {
+                                        "browseEndpoint": { "browseId": "VLPL_lofi" }
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "musicTwoRowItemRenderer": {
+                                      "title": { "runs": [{ "text": "Bandori Marathon" }] },
+                                      "subtitle": { "runs": [{ "text": "Fan Mix" }] },
+                                      "navigationEndpoint": {
+                                        "browseEndpoint": { "browseId": "PL_bandori" }
+                                      }
+                                    }
+                                  }
+                                ]
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val feed = InnerTubeParsers.parseHomeFeed(
+            NetworkClient.json.parseToJsonElement(homeJson).jsonObject
+        )
+        assertEquals(listOf("qp_1"), feed.quickPicks.map { it.videoId })
+        assertEquals(listOf("rec_1"), feed.todayRecommendations.map { it.videoId })
+        assertTrue(feed.artists.any { it.browseId == "UC_AIMER" })
+        assertEquals(listOf("MPREb_book"), feed.albums.map { it.browseId })
+        assertEquals(listOf("MPREb_ep"), feed.eps.map { it.browseId })
+        assertEquals(ReleaseType.EP, feed.eps.first().releaseType)
+        assertEquals(listOf("VLPL_lofi", "PL_bandori"), feed.communityPlaylists.map { it.browseId })
+    }
+
+    @Test
+    fun `parseLikedAlbums extracts albums from FEmusic_liked_albums gridRenderer`() {
+        val albumsJson = """
+            {
+              "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "sectionListRenderer": {
+                          "contents": [{
+                            "gridRenderer": {
+                              "items": [{
+                                "musicTwoRowItemRenderer": {
+                                  "title": { "runs": [{ "text": "Dawn FM" }] },
+                                  "subtitle": { "runs": [{ "text": "Album" }, { "text": " • " }, { "text": "The Weeknd" }, { "text": " • " }, { "text": "2022" }] },
+                                  "navigationEndpoint": {
+                                    "browseEndpoint": {
+                                      "browseId": "MPREb_dawn",
+                                      "browseEndpointContextSupportedConfigs": {
+                                        "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                      }
+                                    }
+                                  }
+                                }
+                              }]
+                            }
+                          }]
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val albums = InnerTubeParsers.parseLikedAlbums(
+            NetworkClient.json.parseToJsonElement(albumsJson).jsonObject
+        )
+        assertEquals(1, albums.size)
+        assertEquals("MPREb_dawn", albums[0].browseId)
+        assertEquals("Dawn FM", albums[0].title)
     }
 }

@@ -3,6 +3,28 @@ package com.zukatune.app.model
 import kotlinx.serialization.Serializable
 
 @Serializable
+enum class MusicVideoType {
+    ATV,
+    OMV,
+    OFFICIAL_SOURCE_MUSIC,
+    UGC,
+    UNKNOWN
+}
+
+@Serializable
+enum class ContentCategory {
+    OFFICIAL_TRACK,
+    MUSIC_VIDEO,
+    LIVE_PERFORMANCE,
+    GAME_ANIME_CLIP
+}
+
+data class ArtistMediaFilter(
+    val includeMv: Boolean = false,
+    val includeLive: Boolean = false
+)
+
+@Serializable
 data class ArtistRef(
     val name: String,
     val browseId: String? = null
@@ -18,7 +40,12 @@ data class Song(
     val thumbnailUrl: String = "",
     val artistBrowseId: String? = null,
     val artists: List<ArtistRef> = emptyList(),
-    val isAutoRadio: Boolean = false
+    val isAutoRadio: Boolean = false,
+    val musicVideoType: MusicVideoType = MusicVideoType.UNKNOWN,
+    val contentCategory: ContentCategory = ContentCategory.OFFICIAL_TRACK,
+    val counterpartVideoId: String? = null,
+    val isPriorityNext: Boolean = false,
+    val queueEntryId: String = ""
 ) {
     fun thumbnailForSize(px: Int): String {
         val normalized = normalizeThumbnailUrl(thumbnailUrl)
@@ -88,9 +115,15 @@ data class Song(
 
 enum class QueueMode {
     NON_PLAYLIST_RADIO,
+    ALBUM,
     PLAYLIST,
     ARTIST
 }
+
+data class AlbumTracksResult(
+    val songs: List<Song>,
+    val playlistId: String? = null
+)
 
 data class ArtistSummary(
     val name: String,
@@ -111,7 +144,8 @@ data class ArtistAlbum(
     val yearOrType: String = "",
     val thumbnailUrl: String = "",
     val artistName: String = "",
-    val releaseType: ReleaseType = ReleaseType.ALBUM
+    val releaseType: ReleaseType = ReleaseType.ALBUM,
+    val playlistId: String? = null
 )
 
 enum class SearchFilter(val label: String) {
@@ -143,8 +177,26 @@ data class ArtistPage(
     val topSongs: List<Song> = emptyList(),
     val albums: List<ArtistAlbum> = emptyList(),
     val singles: List<ArtistAlbum> = emptyList(),
-    val relatedArtists: List<ArtistSummary> = emptyList()
-)
+    val relatedArtists: List<ArtistSummary> = emptyList(),
+    val allSongsBrowseId: String? = null,
+    val allSongsParams: String? = null,
+    val musicVideos: List<Song> = emptyList(),
+    val livePerformances: List<Song> = emptyList()
+) {
+    fun songsForFilter(filter: ArtistMediaFilter): List<Song> {
+        if (!filter.includeMv && !filter.includeLive) return topSongs
+        val seen = HashSet<String>(topSongs.size + musicVideos.size + livePerformances.size)
+        return buildList {
+            for (s in topSongs) if (s.videoId.isNotBlank() && seen.add(s.videoId)) add(s)
+            if (filter.includeMv) {
+                for (s in musicVideos) if (s.videoId.isNotBlank() && seen.add(s.videoId)) add(s)
+            }
+            if (filter.includeLive) {
+                for (s in livePerformances) if (s.videoId.isNotBlank() && seen.add(s.videoId)) add(s)
+            }
+        }
+    }
+}
 
 data class RelatedPlaylistRef(
     val title: String,
@@ -283,6 +335,51 @@ data class RemotePlaylist(
     val subtitle: String = "",
     val thumbnailUrl: String = ""
 )
+
+enum class HomeFeedTab(val label: String) {
+    OVERVIEW("Beranda"),
+    ARTISTS("Artis"),
+    ALBUMS("Album"),
+    EPS("EP"),
+    COMMUNITY_PLAYLISTS("Playlist Komunitas")
+}
+
+data class CommunityPlaylistItem(
+    val browseId: String,
+    val title: String,
+    val subtitle: String = "",
+    val thumbnailUrl: String = "",
+    val previewSongs: List<Song> = emptyList()
+) {
+    fun toRemotePlaylist(): RemotePlaylist = RemotePlaylist(
+        browseId = browseId,
+        title = title,
+        subtitle = subtitle,
+        thumbnailUrl = thumbnailUrl
+    )
+}
+
+data class HomeFeedData(
+    val quickPicks: List<Song> = emptyList(),
+    val todayRecommendations: List<Song> = emptyList(),
+    val artists: List<ArtistSummary> = emptyList(),
+    val albums: List<ArtistAlbum> = emptyList(),
+    val eps: List<ArtistAlbum> = emptyList(),
+    val communityPlaylists: List<CommunityPlaylistItem> = emptyList()
+)
+
+enum class AccountSource(val label: String) {
+    YT_MUSIC("YouTube Music"),
+    SPOTIFY("Spotify"),
+    LOCAL("Lokal"),
+    ADD_ACCOUNT("Tambahkan Akun +")
+}
+
+enum class FavoriteCategoryTab(val label: String) {
+    SONGS("Lagu"),
+    ALBUMS("Album"),
+    PLAYLISTS("Playlist")
+}
 
 data class PlaybackTrackingUrls(
     val videostatsPlaybackUrl: String,

@@ -6,8 +6,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import com.zukatune.app.data.network.NetworkClient
 import com.zukatune.app.model.ArtistRef
+import com.zukatune.app.model.ContentCategory
+import com.zukatune.app.model.MusicVideoType
 import com.zukatune.app.model.Song
 import kotlinx.serialization.encodeToString
+import java.util.UUID
 
 object MediaItemMapper {
     const val STREAM_SCHEME = "zukatune"
@@ -17,10 +20,16 @@ object MediaItemMapper {
     private const val EXTRA_ARTIST_BROWSE_ID = "artist_browse_id"
     private const val EXTRA_ARTISTS_JSON = "artists_json"
     private const val EXTRA_IS_AUTO_RADIO = "is_auto_radio"
+    private const val EXTRA_IS_PRIORITY_NEXT = "is_priority_next"
+    private const val EXTRA_QUEUE_ENTRY_ID = "queue_entry_id"
+    private const val EXTRA_MUSIC_VIDEO_TYPE = "music_video_type"
+    private const val EXTRA_CONTENT_CATEGORY = "content_category"
+    private const val EXTRA_COUNTERPART_VIDEO_ID = "counterpart_video_id"
 
     fun resolveArtworkUrl(song: Song): String = song.thumbnailForSize(512)
 
     fun toMediaItem(song: Song): MediaItem {
+        val entryId = song.queueEntryId.ifBlank { UUID.randomUUID().toString() }
         val extras = Bundle().apply {
             putInt(EXTRA_DURATION_SEC, song.durationSeconds)
             putString(EXTRA_THUMBNAIL_URL, song.thumbnailUrl)
@@ -29,6 +38,11 @@ object MediaItemMapper {
                 putString(EXTRA_ARTISTS_JSON, NetworkClient.json.encodeToString(song.artists))
             }
             putBoolean(EXTRA_IS_AUTO_RADIO, song.isAutoRadio)
+            putBoolean(EXTRA_IS_PRIORITY_NEXT, song.isPriorityNext)
+            putString(EXTRA_QUEUE_ENTRY_ID, entryId)
+            putString(EXTRA_MUSIC_VIDEO_TYPE, song.musicVideoType.name)
+            putString(EXTRA_CONTENT_CATEGORY, song.contentCategory.name)
+            song.counterpartVideoId?.let { putString(EXTRA_COUNTERPART_VIDEO_ID, it) }
         }
         val artworkUri = resolveArtworkUrl(song).takeIf { it.isNotBlank() }?.let(Uri::parse)
         val metadata = MediaMetadata.Builder()
@@ -65,6 +79,12 @@ object MediaItemMapper {
         } else {
             emptyList()
         }
+        val mvType = extras?.getString(EXTRA_MUSIC_VIDEO_TYPE)?.let { raw ->
+            runCatching { MusicVideoType.valueOf(raw) }.getOrNull()
+        } ?: MusicVideoType.UNKNOWN
+        val contentCategory = extras?.getString(EXTRA_CONTENT_CATEGORY)?.let { raw ->
+            runCatching { ContentCategory.valueOf(raw) }.getOrNull()
+        } ?: ContentCategory.OFFICIAL_TRACK
         return Song(
             videoId = videoId,
             title = meta.title?.toString().orEmpty().ifBlank { "Untitled" },
@@ -74,7 +94,12 @@ object MediaItemMapper {
             thumbnailUrl = thumb,
             artistBrowseId = extras?.getString(EXTRA_ARTIST_BROWSE_ID),
             artists = parsedArtists,
-            isAutoRadio = extras?.getBoolean(EXTRA_IS_AUTO_RADIO, false) ?: false
+            isAutoRadio = extras?.getBoolean(EXTRA_IS_AUTO_RADIO, false) ?: false,
+            musicVideoType = mvType,
+            contentCategory = contentCategory,
+            counterpartVideoId = extras?.getString(EXTRA_COUNTERPART_VIDEO_ID),
+            isPriorityNext = extras?.getBoolean(EXTRA_IS_PRIORITY_NEXT, false) ?: false,
+            queueEntryId = extras?.getString(EXTRA_QUEUE_ENTRY_ID).orEmpty()
         )
     }
 }

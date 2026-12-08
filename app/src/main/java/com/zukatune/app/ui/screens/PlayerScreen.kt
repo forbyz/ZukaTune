@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -48,14 +50,21 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
+import sh.calvin.reorderable.ReorderableItem
+import sh.calvin.reorderable.rememberReorderableLazyListState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -74,6 +83,8 @@ import com.zukatune.app.ui.MainViewModel
 import com.zukatune.app.ui.components.AddToPlaylistDialog
 import com.zukatune.app.ui.components.ArtistPickerSheet
 import com.zukatune.app.ui.components.CoverArt
+import com.zukatune.app.ui.components.QueueRemovalUndoBanner
+import com.zukatune.app.ui.components.SongActionSheet
 import com.zukatune.app.ui.components.SongDownloadAction
 import com.zukatune.app.ui.components.dispatchArtistNavigation
 import com.zukatune.app.ui.components.formatDurationMs
@@ -97,12 +108,23 @@ fun PlayerScreen(
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
     val cachedIds by viewModel.cachedVideoIds.collectAsStateWithLifecycle()
     val downloadingIds by viewModel.downloadingVideoIds.collectAsStateWithLifecycle()
+    val autoplayEnabled by viewModel.autoplayEnabled.collectAsStateWithLifecycle()
+    val lastRemovedQueueItem by viewModel.lastRemovedQueueItem.collectAsStateWithLifecycle()
 
     var showQualityDialog by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
     var showPlaylistDialog by remember { mutableStateOf(false) }
+    var songForPlaylistDialog by remember { mutableStateOf<Song?>(null) }
+    var queueActionTarget by remember { mutableStateOf<Pair<Int, Song>?>(null) }
     var showRemoveDownloadDialog by remember { mutableStateOf(false) }
     var artistPickerCandidates by remember { mutableStateOf<List<ArtistRef>?>(null) }
+
+    LaunchedEffect(lastRemovedQueueItem) {
+        if (lastRemovedQueueItem != null) {
+            delay(4_500L)
+            viewModel.dismissUndoRemoval()
+        }
+    }
 
     var isSeeking by remember { mutableStateOf(false) }
     var seekFraction by remember { mutableFloatStateOf(0f) }
@@ -128,13 +150,45 @@ fun PlayerScreen(
         )
     }
 
-    if (showPlaylistDialog && song != null) {
+    val playlistTarget = songForPlaylistDialog ?: if (showPlaylistDialog) song else null
+    if (playlistTarget != null) {
         AddToPlaylistDialog(
-            song = song,
+            song = playlistTarget,
             playlists = playlists,
-            onDismiss = { showPlaylistDialog = false },
-            onSelectPlaylist = { viewModel.addSongToPlaylist(it, song) },
-            onCreateNewPlaylist = { name -> viewModel.createPlaylist(name, initialSong = song) }
+            onDismiss = {
+                showPlaylistDialog = false
+                songForPlaylistDialog = null
+            },
+            onSelectPlaylist = { viewModel.addSongToPlaylist(it, playlistTarget) },
+            onCreateNewPlaylist = { name -> viewModel.createPlaylist(name, initialSong = playlistTarget) }
+        )
+    }
+
+    queueActionTarget?.let { (qIdx, qSong) ->
+        val isCur = qIdx == playbackState.currentIndex
+        val qDownloaded = qSong.videoId in cachedIds
+        val qDownloading = qSong.videoId in downloadingIds
+        SongActionSheet(
+            song = qSong,
+            isLiked = qSong.videoId in likedIds,
+            isInQueue = !isCur,
+            canMoveToNext = !isCur && playbackState.queue.size > 1,
+            isDownloaded = qDownloaded,
+            isDownloading = qDownloading,
+            onDismiss = { queueActionTarget = null },
+            onPlayAfterThis = { viewModel.playAfterThis(qSong) },
+            onPlayNext = { viewModel.playNext(qSong) },
+            onAddToQueue = { viewModel.addToQueue(qSong) },
+            onMoveToNextInQueue = { viewModel.moveQueueItemToNext(qIdx) },
+            onRemoveFromQueue = { viewModel.removeFromQueue(qIdx) },
+            onToggleLike = { viewModel.toggleLike(qSong) },
+            onAddToPlaylist = { songForPlaylistDialog = qSong },
+            onOpenArtist = {
+                showQueueSheet = false
+                openArtistForSong(qSong)
+            },
+            onDownload = { viewModel.downloadSong(qSong) },
+            onRemoveDownload = { viewModel.removeDownloadedSong(qSong.videoId) }
         )
     }
 
@@ -170,25 +224,50 @@ fun PlayerScreen(
     }
 
     if (showQueueSheet) {
+        val indexedQueue = remember(playbackState.queue) {
+            playbackState.queue.mapIndexed { idx, s -> idx to s }
+        }
+        val currentIdx = playbackState.currentIndex
+        val currentEntry = indexedQueue.getOrNull(currentIdx)
+        val previousEntries = remember(indexedQueue, currentIdx) {
+            if (currentIdx > 0) indexedQueue.subList(0, currentIdx) else emptyList()
+        }
+        val upcomingAll = remember(indexedQueue, currentIdx) {
+            indexedQueue.drop((currentIdx + 1).coerceAtLeast(0))
+        }
+        val upcomingManual = remember(upcomingAll) {
+            upcomingAll.filter { !it.second.isAutoRadio }
+        }
+        val upcomingRadio = remember(upcomingAll) {
+            upcomingAll.filter { it.second.isAutoRadio }
+        }
+
+        fun upcomingItemKey(idx: Int, s: Song): String =
+            "q_up_${s.queueEntryId.ifBlank { "${idx}_${s.videoId}" }}"
+
+        val queueListState = rememberLazyListState()
+        val reorderableQueueState = rememberReorderableLazyListState(queueListState) { from, to ->
+            val fromKey = from.key as? String ?: return@rememberReorderableLazyListState
+            val toKey = to.key as? String ?: return@rememberReorderableLazyListState
+            val fromEntry = upcomingAll.firstOrNull { upcomingItemKey(it.first, it.second) == fromKey }
+                ?: return@rememberReorderableLazyListState
+            val toEntry = upcomingAll.firstOrNull { upcomingItemKey(it.first, it.second) == toKey }
+                ?: return@rememberReorderableLazyListState
+            if (fromEntry.first != toEntry.first) {
+                viewModel.moveQueueItem(fromEntry.first, toEntry.first)
+            }
+        }
+
+        val sheetState = rememberModalBottomSheetState(
+            skipPartiallyExpanded = true,
+            confirmValueChange = { !reorderableQueueState.isAnyItemDragging }
+        )
+
         ModalBottomSheet(
             onDismissRequest = { showQueueSheet = false },
+            sheetState = sheetState,
             containerColor = SurfaceDark
         ) {
-            val indexedQueue = remember(playbackState.queue) {
-                playbackState.queue.mapIndexed { idx, s -> idx to s }
-            }
-            val currentIdx = playbackState.currentIndex
-            val currentEntry = indexedQueue.getOrNull(currentIdx)
-            val previousEntries = remember(indexedQueue, currentIdx) {
-                if (currentIdx > 0) indexedQueue.subList(0, currentIdx) else emptyList()
-            }
-            val upcomingManual = remember(indexedQueue, currentIdx) {
-                indexedQueue.drop((currentIdx + 1).coerceAtLeast(0)).filter { !it.second.isAutoRadio }
-            }
-            val upcomingRadio = remember(indexedQueue, currentIdx) {
-                indexedQueue.drop((currentIdx + 1).coerceAtLeast(0)).filter { it.second.isAutoRadio }
-            }
-
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -196,22 +275,70 @@ fun PlayerScreen(
                     .imePadding()
                     .padding(bottom = 16.dp)
             ) {
-                Text(
-                    text = "Antrean Putar (${playbackState.queue.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                )
-                LazyColumn(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 400.dp)
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Antrean Putar (${playbackState.queue.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                        if (upcomingAll.size > 1) {
+                            Text(
+                                text = "Tahan & geser lagu untuk ubah urutan",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { viewModel.setAutoplayEnabled(!autoplayEnabled) }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "Putar Otomatis",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (autoplayEnabled) Color.White else TextSecondary
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Switch(
+                            checked = autoplayEnabled,
+                            onCheckedChange = viewModel::setAutoplayEnabled,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = AccentCoral
+                            )
+                        )
+                    }
+                }
+
+                lastRemovedQueueItem?.let { removed ->
+                    QueueRemovalUndoBanner(
+                        removedTitle = removed.song.title,
+                        onUndo = viewModel::undoRemoveFromQueue,
+                        onDismiss = viewModel::dismissUndoRemoval
+                    )
+                }
+
+                LazyColumn(
+                    state = queueListState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
                 ) {
                     if (currentEntry != null) {
                         item(key = "q_hdr_current") {
                             QueueSectionLabel("Sedang Diputar")
                         }
-                        item(key = "q_cur_${currentEntry.first}_${currentEntry.second.videoId}") {
+                        item(key = "q_cur_${currentEntry.second.queueEntryId.ifBlank { "${currentEntry.first}_${currentEntry.second.videoId}" }}") {
                             QueueItemRow(
                                 index = currentEntry.first,
                                 item = currentEntry.second,
@@ -224,6 +351,7 @@ fun PlayerScreen(
                                     showQueueSheet = false
                                 },
                                 onRemove = {},
+                                onOpenActions = { queueActionTarget = currentEntry },
                                 onOpenArtist = {
                                     showQueueSheet = false
                                     openArtistForSong(currentEntry.second)
@@ -236,24 +364,35 @@ fun PlayerScreen(
                         item(key = "q_hdr_manual") {
                             QueueSectionLabel("Berikutnya di Antrean")
                         }
-                        items(upcomingManual, key = { "q_man_${it.first}_${it.second.videoId}" }) { (idx, item) ->
-                            QueueItemRow(
-                                index = idx,
-                                item = item,
-                                isCurrent = false,
-                                isDownloaded = item.videoId in cachedIds,
-                                isDownloading = item.videoId in downloadingIds,
-                                onDownload = { viewModel.downloadSong(item) },
-                                onJump = {
-                                    viewModel.jumpToQueueIndex(idx)
-                                    showQueueSheet = false
-                                },
-                                onRemove = { viewModel.removeFromQueue(idx) },
-                                onOpenArtist = {
-                                    showQueueSheet = false
-                                    openArtistForSong(item)
-                                }
-                            )
+                        items(upcomingManual, key = { upcomingItemKey(it.first, it.second) }) { entry ->
+                            val (idx, item) = entry
+                            val itemKey = upcomingItemKey(idx, item)
+                            ReorderableItem(reorderableQueueState, key = itemKey) { isDragging ->
+                                QueueItemRow(
+                                    index = idx,
+                                    item = item,
+                                    isCurrent = false,
+                                    isDownloaded = item.videoId in cachedIds,
+                                    isDownloading = item.videoId in downloadingIds,
+                                    onDownload = { viewModel.downloadSong(item) },
+                                    onJump = {
+                                        viewModel.jumpToQueueIndex(idx)
+                                        showQueueSheet = false
+                                    },
+                                    onRemove = { viewModel.removeFromQueue(idx) },
+                                    onOpenActions = { queueActionTarget = entry },
+                                    onOpenArtist = {
+                                        showQueueSheet = false
+                                        openArtistForSong(item)
+                                    },
+                                    dragHandleModifier = with(this) { Modifier.draggableHandle() },
+                                    modifier = with(this) {
+                                        Modifier
+                                            .longPressDraggableHandle()
+                                            .background(if (isDragging) SurfaceElevated else Color.Transparent)
+                                    }
+                                )
+                            }
                         }
                     }
 
@@ -261,24 +400,35 @@ fun PlayerScreen(
                         item(key = "q_hdr_radio") {
                             QueueSectionLabel("Putar Otomatis (Sejenis)")
                         }
-                        items(upcomingRadio, key = { "q_rad_${it.first}_${it.second.videoId}" }) { (idx, item) ->
-                            QueueItemRow(
-                                index = idx,
-                                item = item,
-                                isCurrent = false,
-                                isDownloaded = item.videoId in cachedIds,
-                                isDownloading = item.videoId in downloadingIds,
-                                onDownload = { viewModel.downloadSong(item) },
-                                onJump = {
-                                    viewModel.jumpToQueueIndex(idx)
-                                    showQueueSheet = false
-                                },
-                                onRemove = { viewModel.removeFromQueue(idx) },
-                                onOpenArtist = {
-                                    showQueueSheet = false
-                                    openArtistForSong(item)
-                                }
-                            )
+                        items(upcomingRadio, key = { upcomingItemKey(it.first, it.second) }) { entry ->
+                            val (idx, item) = entry
+                            val itemKey = upcomingItemKey(idx, item)
+                            ReorderableItem(reorderableQueueState, key = itemKey) { isDragging ->
+                                QueueItemRow(
+                                    index = idx,
+                                    item = item,
+                                    isCurrent = false,
+                                    isDownloaded = item.videoId in cachedIds,
+                                    isDownloading = item.videoId in downloadingIds,
+                                    onDownload = { viewModel.downloadSong(item) },
+                                    onJump = {
+                                        viewModel.jumpToQueueIndex(idx)
+                                        showQueueSheet = false
+                                    },
+                                    onRemove = { viewModel.removeFromQueue(idx) },
+                                    onOpenActions = { queueActionTarget = entry },
+                                    onOpenArtist = {
+                                        showQueueSheet = false
+                                        openArtistForSong(item)
+                                    },
+                                    dragHandleModifier = with(this) { Modifier.draggableHandle() },
+                                    modifier = with(this) {
+                                        Modifier
+                                            .longPressDraggableHandle()
+                                            .background(if (isDragging) SurfaceElevated else Color.Transparent)
+                                    }
+                                )
+                            }
                         }
                     }
 
@@ -286,7 +436,11 @@ fun PlayerScreen(
                         item(key = "q_hdr_prev") {
                             QueueSectionLabel("Sebelumnya")
                         }
-                        items(previousEntries, key = { "q_prev_${it.first}_${it.second.videoId}" }) { (idx, item) ->
+                        items(
+                            previousEntries,
+                            key = { "q_prev_${it.second.queueEntryId.ifBlank { "${it.first}_${it.second.videoId}" }}" }
+                        ) { entry ->
+                            val (idx, item) = entry
                             QueueItemRow(
                                 index = idx,
                                 item = item,
@@ -299,6 +453,7 @@ fun PlayerScreen(
                                     showQueueSheet = false
                                 },
                                 onRemove = { viewModel.removeFromQueue(idx) },
+                                onOpenActions = { queueActionTarget = entry },
                                 onOpenArtist = {
                                     showQueueSheet = false
                                     openArtistForSong(item)
@@ -970,10 +1125,13 @@ private fun QueueItemRow(
     onDownload: () -> Unit,
     onJump: () -> Unit,
     onRemove: () -> Unit,
-    onOpenArtist: () -> Unit
+    onOpenActions: () -> Unit,
+    onOpenArtist: () -> Unit,
+    dragHandleModifier: Modifier? = null,
+    modifier: Modifier = Modifier
 ) {
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onJump)
             .padding(horizontal = 16.dp, vertical = 8.dp),
@@ -1005,8 +1163,26 @@ private fun QueueItemRow(
             isDownloading = isDownloading,
             onDownload = onDownload
         )
+        if (dragHandleModifier != null) {
+            Box(
+                modifier = dragHandleModifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(8.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_drag_handle),
+                    contentDescription = "Geser urutan",
+                    tint = TextSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+        IconButton(onClick = onOpenActions, modifier = Modifier.size(36.dp)) {
+            Icon(Icons.Default.MoreVert, contentDescription = "Opsi lagu", tint = TextSecondary)
+        }
         if (!isCurrent && index >= 0) {
-            IconButton(onClick = onRemove) {
+            IconButton(onClick = onRemove, modifier = Modifier.size(36.dp)) {
                 Icon(Icons.Default.Close, contentDescription = "Hapus", tint = TextSecondary)
             }
         }

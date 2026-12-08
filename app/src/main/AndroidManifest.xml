@@ -39,6 +39,22 @@
             android:process=":login"
             android:theme="@style/Theme.ZukaTune" />
 
+        <activity
+            android:name=".auth.SpotifyLoginActivity"
+            android:exported="false"
+            android:process=":login"
+            android:theme="@style/Theme.ZukaTune" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <!-- Exported intentionally for Media3 lockscreen / SystemUI / Bluetooth media controls -->
         <service
             android:name=".playback.PlaybackService"

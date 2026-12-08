@@ -75,6 +75,8 @@ fun AccountSettingsSheet(
     isSyncing: Boolean,
     statusMessage: String?,
     authSessionExpired: Boolean,
+    autoplayEnabled: Boolean,
+    preferOfficialAudio: Boolean,
     ytHistorySyncEnabled: Boolean,
     notificationLyricsEnabled: Boolean,
     audioQuality: AudioQuality,
@@ -83,6 +85,8 @@ fun AccountSettingsSheet(
     onLoginWithManualCookie: (String) -> Unit,
     onSyncLibrary: () -> Unit,
     onLogout: () -> Unit,
+    onToggleAutoplay: (Boolean) -> Unit,
+    onTogglePreferOfficialAudio: (Boolean) -> Unit,
     onToggleYtHistorySync: (Boolean) -> Unit,
     onToggleNotificationLyrics: (Boolean) -> Unit,
     onSelectAudioQuality: (AudioQuality) -> Unit,
@@ -92,7 +96,11 @@ fun AccountSettingsSheet(
     cacheMessage: String?,
     onSelectCacheLimit: (Int) -> Unit,
     onClearAudioCache: () -> Unit,
-    onClearLyricsCache: () -> Unit
+    onClearLyricsCache: () -> Unit,
+    spotifyLoggedIn: Boolean = false,
+    spotifyDisplayName: String? = null,
+    onConnectSpotify: () -> Unit = {},
+    onLogoutSpotify: () -> Unit = {}
 ) {
     var showManualCookieDialog by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf<String?>(null) }
@@ -147,147 +155,96 @@ fun AccountSettingsSheet(
                 .padding(bottom = 28.dp)
         ) {
             Text(
-                text = "Akun & Pengaturan",
+                text = "Pengaturan",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
                 color = Color.White
             )
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
 
-            // YouTube Music Account Card
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = SurfaceElevated,
-                modifier = Modifier.fillMaxWidth()
+            // Playback Preferences: Putar Otomatis & Utamakan Audio Resmi
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onToggleAutoplay(!autoplayEnabled) }
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        AccountAvatar(
-                            avatarUrl = session?.account?.avatarUrl.orEmpty(),
-                            isLoggedIn = session?.isLoggedIn == true,
-                            sizeDp = 44
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            val account = session?.account
-                            Text(
-                                text = when {
-                                    session?.isLoggedIn == true -> account?.name?.ifBlank { "Akun YouTube Music" } ?: "Akun YouTube Music"
-                                    else -> "Belum Login YouTube Music"
-                                },
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = when {
-                                    session?.isLoggedIn == true ->
-                                        account?.email?.ifBlank { account.handle.ifBlank { "Terhubung • Sinkronisasi aktif" } }
-                                            ?: "Terhubung • Sinkronisasi aktif"
-                                    else -> "Login untuk Quick Picks personal, Favorit & Playlist YT Music"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextSecondary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        if (isSyncing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.dp,
-                                color = AccentCoral
-                            )
-                        }
-                    }
-
-                    if (session?.isLoggedIn == true && authSessionExpired) {
-                        Spacer(Modifier.height(10.dp))
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = AccentCoral.copy(alpha = 0.16f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                Text(
-                                    text = "Sesi akun Google berakhir. Masuk kembali agar riwayat & favorit tetap tersinkron.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color.White
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Button(
-                                    onClick = {
-                                        onDismiss()
-                                        onLoginWithWebView(true)
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = AccentCoral),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text("Masuk Kembali")
-                                }
-                            }
-                        }
-                    } else if (!statusMessage.isNullOrBlank()) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = statusMessage,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = AccentCoral
-                        )
-                    }
-
-                    Spacer(Modifier.height(12.dp))
-
-                    if (session?.isLoggedIn == true) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                onClick = onSyncLibrary,
-                                enabled = !isSyncing,
-                                colors = ButtonDefaults.buttonColors(containerColor = AccentCoral),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Sinkronkan")
-                            }
-                            OutlinedButton(
-                                onClick = onLogout,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("Logout")
-                            }
-                        }
-                    } else {
-                        Button(
-                            onClick = {
-                                onDismiss()
-                                onLoginWithWebView(true)
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentCoral),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Login Akun YouTube Music")
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        TextButton(
-                            onClick = { showManualCookieDialog = true },
-                            modifier = Modifier.align(Alignment.CenterHorizontally)
-                        ) {
-                            Text("Atau tempel Cookie YT Music manual", color = TextSecondary)
-                        }
-                    }
+                Icon(
+                    painter = painterResource(R.drawable.ic_auto_awesome),
+                    contentDescription = null,
+                    tint = if (autoplayEnabled) AccentCoral else TextSecondary,
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Putar Otomatis",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White
+                    )
+                    Text(
+                        text = "Lanjut putar lagu lain artis tersebut atau segenre setelah album/playlist habis",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
                 }
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = autoplayEnabled,
+                    onCheckedChange = onToggleAutoplay,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = AccentCoral
+                    )
+                )
             }
 
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider(color = DividerSubtle)
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(4.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onTogglePreferOfficialAudio(!preferOfficialAudio) }
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_album),
+                    contentDescription = null,
+                    tint = if (preferOfficialAudio) AccentCoral else TextSecondary,
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Utamakan Audio Resmi (ATV)",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White
+                    )
+                    Text(
+                        text = "Ganti lagu non-studio di antrean otomatis dengan versi audio studio resmi",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = preferOfficialAudio,
+                    onCheckedChange = onTogglePreferOfficialAudio,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = AccentCoral
+                    )
+                )
+            }
+
+            Spacer(Modifier.height(4.dp))
 
             if (session?.isLoggedIn == true) {
                 Row(
@@ -369,6 +326,176 @@ fun AccountSettingsSheet(
                         checkedTrackColor = AccentCoral
                     )
                 )
+            }
+
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = DividerSubtle)
+            Spacer(Modifier.height(12.dp))
+
+            // Quick Account Management Card
+            Text(
+                text = "Akun Terhubung (Kelola lebih lengkap di tab Saya)",
+                style = MaterialTheme.typography.labelLarge,
+                color = TextSecondary
+            )
+            Spacer(Modifier.height(8.dp))
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = SurfaceElevated,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        AccountAvatar(
+                            avatarUrl = session?.account?.avatarUrl.orEmpty(),
+                            isLoggedIn = session?.isLoggedIn == true,
+                            sizeDp = 40
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            val account = session?.account
+                            Text(
+                                text = if (session?.isLoggedIn == true) {
+                                    account?.name?.ifBlank { "YouTube Music" } ?: "YouTube Music"
+                                } else {
+                                    "YouTube Music (Belum Login)"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (session?.isLoggedIn == true) {
+                                    account?.email?.ifBlank { account.handle.ifBlank { "Terhubung" } } ?: "Terhubung"
+                                } else {
+                                    "Sinkronisasi Quick Picks, Favorit & Playlist YT Music"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (isSyncing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = AccentCoral
+                            )
+                        }
+                    }
+
+                    if (session?.isLoggedIn == true && authSessionExpired) {
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = {
+                                onDismiss()
+                                onLoginWithWebView(true)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentCoral),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Sesi Google Habis • Masuk Kembali")
+                        }
+                    } else if (!statusMessage.isNullOrBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = statusMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AccentCoral
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    if (session?.isLoggedIn == true) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = onSyncLibrary,
+                                enabled = !isSyncing,
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentCoral),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Sinkronkan")
+                            }
+                            OutlinedButton(
+                                onClick = onLogout,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Logout")
+                            }
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                onDismiss()
+                                onLoginWithWebView(true)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentCoral),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Login Akun YouTube Music")
+                        }
+                        TextButton(
+                            onClick = { showManualCookieDialog = true },
+                            modifier = Modifier.align(Alignment.CenterHorizontally)
+                        ) {
+                            Text("Atau tempel Cookie YT Music manual", color = TextSecondary)
+                        }
+                    }
+
+                    HorizontalDivider(color = DividerSubtle, modifier = Modifier.padding(vertical = 10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_spotify),
+                            contentDescription = null,
+                            tint = SpotifyGreen,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (spotifyLoggedIn) {
+                                    spotifyDisplayName?.ifBlank { "Spotify Terhubung" } ?: "Spotify Terhubung"
+                                } else {
+                                    "Spotify (Belum Terhubung)"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "1-Ketuk tanpa Client ID",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
+                        if (spotifyLoggedIn) {
+                            TextButton(onClick = onLogoutSpotify) {
+                                Text("Logout", color = AccentCoral)
+                            }
+                        } else {
+                            TextButton(onClick = {
+                                onDismiss()
+                                onConnectSpotify()
+                            }) {
+                                Text("Hubungkan", color = SpotifyGreen, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
             }
 
             Spacer(Modifier.height(10.dp))

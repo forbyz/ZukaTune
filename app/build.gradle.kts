@@ -1,3 +1,20 @@
+import java.util.Properties
+
+val keystoreProps = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.isFile) {
+        file.inputStream().use(::load)
+    }
+}
+val releaseStoreFilePath = keystoreProps.getProperty("storeFile")
+    ?: System.getenv("ZUKATUNE_STORE_FILE").orEmpty()
+val releaseStorePassword = keystoreProps.getProperty("storePassword")
+    ?: System.getenv("ZUKATUNE_STORE_PASSWORD").orEmpty()
+val releaseKeyAlias = keystoreProps.getProperty("keyAlias")
+    ?: System.getenv("ZUKATUNE_KEY_ALIAS").orEmpty()
+val releaseKeyPassword = keystoreProps.getProperty("keyPassword")
+    ?: System.getenv("ZUKATUNE_KEY_PASSWORD").orEmpty()
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -14,12 +31,23 @@ android {
         applicationId = "com.zukatune.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 8
-        versionName = "2.3.5"
+        versionCode = 9
+        versionName = "3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
+        }
+    }
+
+    signingConfigs {
+        create("release") {
+            if (releaseStoreFilePath.isNotBlank()) {
+                storeFile = rootProject.file(releaseStoreFilePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
         }
     }
 
@@ -31,8 +59,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Signed with debug key for immediate local testing; replace with release keystore for distribution
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
         debug {
             isMinifyEnabled = false
@@ -117,6 +144,7 @@ dependencies {
 
     implementation(libs.coil.compose)
     implementation(libs.newpipe.extractor)
+    implementation(libs.sh.calvin.reorderable)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
