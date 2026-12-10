@@ -45,6 +45,7 @@ data class SpotifyPlaylist(
     val id: String,
     val title: String,
     val ownerName: String = "",
+    val description: String = "",
     val trackCount: Int = 0,
     val thumbnailUrl: String = "",
     val uri: String = ""
@@ -56,6 +57,43 @@ data class SpotifyArtistItem(
     val thumbnailUrl: String = "",
     val genres: List<String> = emptyList()
 )
+
+sealed interface SpotifyHomeItem {
+    val stableId: String
+
+    data class TrackItem(val track: SpotifyTrack) : SpotifyHomeItem {
+        override val stableId: String get() = "track:${track.id}"
+    }
+
+    data class AlbumItem(val album: SpotifyAlbum) : SpotifyHomeItem {
+        override val stableId: String get() = "album:${album.id}"
+    }
+
+    data class PlaylistItem(val playlist: SpotifyPlaylist) : SpotifyHomeItem {
+        override val stableId: String get() = "playlist:${playlist.id}"
+    }
+
+    data class ArtistItem(val artist: SpotifyArtistItem) : SpotifyHomeItem {
+        override val stableId: String get() = "artist:${artist.id}"
+    }
+}
+
+data class SpotifyHomeSection(
+    val id: String,
+    val title: String,
+    val subtitle: String = "",
+    val isShortcuts: Boolean = false,
+    val isRecentlyPlayed: Boolean = false,
+    val items: List<SpotifyHomeItem> = emptyList()
+)
+
+data class SpotifyHomeFeed(
+    val greeting: String = "",
+    val sections: List<SpotifyHomeSection> = emptyList()
+) {
+    val isEmpty: Boolean
+        get() = sections.none { it.items.isNotEmpty() }
+}
 
 enum class SpotifyTimeRange(val apiValue: String, val label: String) {
     SHORT_TERM("short_term", "Bulan Ini"),

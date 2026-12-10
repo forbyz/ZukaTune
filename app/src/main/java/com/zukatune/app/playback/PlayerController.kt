@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.util.Log
 import androidx.core.content.ContextCompat
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -32,6 +33,7 @@ import kotlinx.coroutines.launch
 data class PlaybackUiState(
     val currentSong: Song? = null,
     val queue: List<Song> = emptyList(),
+    val playbackOrder: List<Int> = emptyList(),
     val currentIndex: Int = -1,
     val queueMode: QueueMode = QueueMode.NON_PLAYLIST_RADIO,
     val isPlaying: Boolean = false,
@@ -55,7 +57,7 @@ class PlayerController(
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
     private var positionTickerJob: Job? = null
-    private var pendingAction: ((MediaController) -> Unit)? = null
+    private val pendingActions = ArrayDeque<(MediaController) -> Unit>()
 
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
@@ -90,11 +92,22 @@ class PlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            val rawMessage = error.cause?.localizedMessage ?: error.localizedMessage ?: "Gagal memutar audio"
+            val currentTitle = _state.value.currentSong?.title?.takeIf { it.isNotBlank() }
+            val displayMessage = if (
+                currentTitle != null &&
+                (rawMessage.startsWith("Gagal memuat stream audio untuk ") ||
+                    rawMessage.startsWith("Audio tidak tersedia untuk "))
+            ) {
+                "Gagal memuat stream audio untuk \"$currentTitle\""
+            } else {
+                rawMessage
+            }
             _state.update {
                 it.copy(
                     isBuffering = false,
                     isPlaying = false,
-                    errorMessage = error.cause?.localizedMessage ?: error.localizedMessage ?: "Gagal memutar audio"
+                    errorMessage = displayMessage
                 )
             }
         }
@@ -117,8 +130,10 @@ class PlayerController(
                 val controller = future.get()
                 mediaController = controller
                 controller.addListener(playerListener)
-                pendingAction?.invoke(controller)
-                pendingAction = null
+                while (pendingActions.isNotEmpty()) {
+                    val action = pendingActions.removeFirst()
+                    action(controller)
+                }
                 syncFromPlayer()
                 if (controller.isPlaying) startPositionTicker()
             } catch (e: Exception) {
@@ -136,7 +151,7 @@ class PlayerController(
         } else {
             mediaController = null
             controllerFuture = null
-            pendingAction = action
+            pendingActions.addLast(action)
             connect()
         }
     }
@@ -148,8 +163,11 @@ class PlayerController(
         mode: QueueMode = QueueMode.NON_PLAYLIST_RADIO,
         shuffle: Boolean = false,
         albumPlaylistId: String? = null,
+        sourcePlaylistId: String? = null,
         sourceArtistName: String? = null,
-        sourceArtistBrowseId: String? = null
+        sourceArtistBrowseId: String? = null,
+        hasPendingExternalTracks: Boolean = false,
+        forceRadio: Boolean = false
     ) {
         val safeQueue: List<Song>
         val safeIndex: Int
@@ -187,14 +205,18 @@ class PlayerController(
             mode = mode,
             seedSong = seedSong,
             albumPlaylistId = albumPlaylistId,
+            sourcePlaylistId = sourcePlaylistId,
             sourceArtistName = resolvedArtistName,
-            sourceArtistBrowseId = resolvedArtistBrowse
+            sourceArtistBrowseId = resolvedArtistBrowse,
+            hasPendingExternalTracks = hasPendingExternalTracks,
+            forceRadio = forceRadio
         )
 
         _state.update {
             it.copy(
                 currentSong = seedSong,
                 queue = safeQueue,
+                playbackOrder = safeQueue.indices.toList(),
                 currentIndex = safeIndex,
                 queueMode = mode,
                 isBuffering = true,
@@ -580,6 +602,27 @@ class PlayerController(
         }
     }
 
+    private fun readPlaybackOrder(controller: MediaController): List<Int> {
+        val timeline = controller.currentTimeline
+        if (timeline.isEmpty) return emptyList()
+        if (!controller.shuffleModeEnabled) {
+            return (0 until timeline.windowCount).toList()
+        }
+        val result = ArrayList<Int>(timeline.windowCount)
+        var idx = timeline.getFirstWindowIndex(true)
+        while (idx != C.INDEX_UNSET && result.size < timeline.windowCount) {
+            result.add(idx)
+            idx = timeline.getNextWindowIndex(idx, Player.REPEAT_MODE_OFF, true)
+        }
+        if (result.size != timeline.windowCount) {
+            val present = result.toHashSet()
+            for (i in 0 until timeline.windowCount) {
+                if (i !in present) result.add(i)
+            }
+        }
+        return result
+    }
+
     private fun readControllerQueue(controller: MediaController): List<Song> {
         val count = controller.mediaItemCount
         return buildList(count) {
@@ -592,6 +635,7 @@ class PlayerController(
     private fun syncFromPlayer() {
         val controller = mediaController ?: return
         val queue = readControllerQueue(controller)
+        val playbackOrder = readPlaybackOrder(controller)
         val idx = controller.currentMediaItemIndex.takeIf { it in queue.indices } ?: -1
         val current = queue.getOrNull(idx)
         val rawDuration = controller.duration
@@ -605,6 +649,7 @@ class PlayerController(
             prev.copy(
                 currentSong = current,
                 queue = queue,
+                playbackOrder = playbackOrder,
                 currentIndex = idx,
                 queueMode = container.queueSession.value.mode,
                 isPlaying = controller.isPlaying,
@@ -613,7 +658,15 @@ class PlayerController(
                 durationMs = effectiveDuration,
                 shuffleEnabled = controller.shuffleModeEnabled,
                 repeatMode = controller.repeatMode,
-                errorMessage = if (controller.playbackState == Player.STATE_READY || controller.isPlaying) null else prev.errorMessage
+                errorMessage = if (
+                    controller.playbackState == Player.STATE_READY ||
+                    controller.playbackState == Player.STATE_BUFFERING ||
+                    controller.isPlaying
+                ) {
+                    null
+                } else {
+                    prev.errorMessage
+                }
             )
         }
     }

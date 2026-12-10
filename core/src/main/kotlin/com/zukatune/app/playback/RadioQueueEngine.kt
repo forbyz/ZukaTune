@@ -108,15 +108,15 @@ object RadioQueueEngine {
 
     private val KOPLO_KEYWORDS = compileWordRegexes(
         "koplo", "dangdut", "jedag", "jedug", "breakbeat", "funkot", "campursari", "pantura",
-        "new pallapa", "adella", "om", "denny caknan", "happy asmara", "ndarboy", "guyon waton",
-        "aftershine", "gilga", "dj remix", "dj", "plat kt", "full bass"
+        "new pallapa", "adella", "om adella", "om pallapa", "denny caknan", "happy asmara",
+        "ndarboy", "guyon waton", "aftershine", "gilga", "dj remix", "dj koplo", "dj desa",
+        "plat kt", "full bass"
     )
     private val FUNK_BRAZILIAN_PHONK_KEYWORDS = compileWordRegexes(
-        "funk", "brazilian funk", "baile funk", "funk carioca", "mega funk", "montagem",
-        "automotivo", "mandelao", "phonk", "drift phonk", "brazilian phonk", "nu-disco",
-        "disco funk", "boogie", "slap bass", "kordhell", "dvrst", "playaphonk", "interworld",
-        "sxmpra", "ghostface playa", "pharmacist", "mc gw", "mc kevin", "mc ryan",
-        "dj arana", "djonga", "mc hariel", "mc ig", "bibi babydoll", "hensonn"
+        "brazilian funk", "baile funk", "funk carioca", "funk brasileiro", "mega funk", "montagem",
+        "automotivo", "mandelao", "phonk", "drift phonk", "brazilian phonk", "kordhell", "dvrst",
+        "playaphonk", "interworld", "sxmpra", "ghostface playa", "pharmacist", "mc gw", "mc kevin",
+        "mc ryan", "dj arana", "djonga", "mc hariel", "mc ig", "bibi babydoll", "hensonn"
     )
     private val METAL_HARD_ROCK_KEYWORDS = compileWordRegexes(
         "heavy metal", "metalcore", "deathcore", "thrash", "black metal", "death metal",
@@ -166,9 +166,11 @@ object RadioQueueEngine {
         "barasuara", "efek rumah kaca", ".feast", "feast", "sheila on 7", "dewa 19", "dewa", "noah",
         "peterpan", "padi", "chrisye", "glenn fredly", "raisa", "afgan", "mahalini", "bernadya",
         "juicy luicy", "sal priadi", "yura yunita", "rizky febian", "tiara andini", "lyodra",
-        "virgoun", "fiersa besari", "indonesian", "indo indie", "indo pop", "musik indonesia",
-        "hati", "jalan", "cinta", "rindu", "senja", "kisah", "untukmu", "bersamamu", "selalu",
-        "kamu", "aku", "kita", "yang", "dan", "tak", "bukan", "malam", "lagu", "sepatu", "monokrom"
+        "virgoun", "fiersa besari", "nadhif basalamah", "raim laode", "perunggu", "for revenge",
+        "last child", "nidji", "vierra", "vierratale", "batas senja",
+        "indonesian", "indo indie", "indo pop", "musik indonesia",
+        "hati", "cinta", "rindu", "senja", "kisah", "untukmu", "bersamamu", "selalu",
+        "lagu", "sepatu", "monokrom", "segampang"
     )
     private val ROCK_GENERAL_KEYWORDS = compileWordRegexes(
         "rock", "indie rock", "alt rock", "alternative rock", "alternative", "punk", "pop punk",
@@ -190,10 +192,10 @@ object RadioQueueEngine {
         "jimmy eat world", "a day to remember", "architects", "spiritbox", "polyphia", "covet"
     )
     private val ROCK_ARTIST_ONLY_KEYWORDS = compileWordRegexes(
-        "oasis", "muse", "queen", "blur", "pulp", "suede", "kiss", "rush", "boston", "journey",
-        "chicago", "cream", "tool", "ghost", "sleep token", "the animals", "the doors",
+        "oasis", "muse", "queen", "blur", "pulp", "suede", "rush", "boston", "journey",
+        "cream", "tool", "ghost", "sleep token", "the animals", "the doors",
         "the who", "the kinks", "the smiths", "the cure", "depeche mode", "gorillaz", "pixies",
-        "garbage", "hole", "cake", "bush", "live", "creed", "nickelback", "staind", "seether",
+        "garbage", "hole", "creed", "nickelback", "staind", "seether",
         "shinedown", "chevelle", "halestorm"
     )
     private val EMO_RAP_GENERAL_KEYWORDS = compileWordRegexes(
@@ -847,12 +849,12 @@ object RadioQueueEngine {
     private fun computeSourceTrust(source: CandidateSource, sourceRank: Int): Double {
         val rank = sourceRank.coerceAtLeast(0)
         return when (source) {
-            CandidateSource.SEED_RADIO_INITIAL -> maxOf(0.0, 14.0 - rank * 0.7)
-            CandidateSource.SIMILAR_ARTIST_TOP -> maxOf(6.0, 16.0 - rank * 0.8)
-            CandidateSource.RELATED_PLAYLIST -> maxOf(4.0, 12.0 - rank * 0.5)
-            CandidateSource.RELATED_TAB_SONG -> maxOf(2.0, 10.0 - rank * 0.5)
-            CandidateSource.REANCHORED_RADIO -> maxOf(0.0, 10.0 - rank * 0.6)
-            CandidateSource.RADIO_CONTINUATION -> maxOf(-8.0, 4.0 - rank * 0.6)
+            CandidateSource.SEED_RADIO_INITIAL -> maxOf(16.0, 60.0 - rank * 1.6)
+            CandidateSource.RADIO_CONTINUATION -> maxOf(10.0, 46.0 - rank * 1.2)
+            CandidateSource.REANCHORED_RADIO -> maxOf(10.0, 38.0 - rank * 1.0)
+            CandidateSource.RELATED_TAB_SONG -> maxOf(8.0, 30.0 - rank * 0.8)
+            CandidateSource.SIMILAR_ARTIST_TOP -> maxOf(8.0, 28.0 - rank * 0.8)
+            CandidateSource.RELATED_PLAYLIST -> maxOf(8.0, 26.0 - rank * 0.8)
         }
     }
 
@@ -863,7 +865,7 @@ object RadioQueueEngine {
         if (anchorBuckets.isEmpty() || candBuckets.isEmpty()) return 0.0
         val overlap = anchorBuckets.intersect(candBuckets).size
         if (overlap > 0) {
-            return 45.0 + ((overlap - 1) * 10.0)
+            return 6.0 + ((overlap - 1) * 2.0)
         }
 
         var best = -55.0
@@ -871,15 +873,15 @@ object RadioQueueEngine {
             for (c in candBuckets) {
                 val pairScore = when {
                     (a == GenreBucket.JROCK_ANIME_ROCK && c == GenreBucket.ROCK_ALT) ||
-                        (a == GenreBucket.ROCK_ALT && c == GenreBucket.JROCK_ANIME_ROCK) -> 30.0
+                        (a == GenreBucket.ROCK_ALT && c == GenreBucket.JROCK_ANIME_ROCK) -> 5.0
                     (a == GenreBucket.JROCK_ANIME_ROCK && c == GenreBucket.JPOP_ANIME) ||
-                        (a == GenreBucket.JPOP_ANIME && c == GenreBucket.JROCK_ANIME_ROCK) -> 24.0
+                        (a == GenreBucket.JPOP_ANIME && c == GenreBucket.JROCK_ANIME_ROCK) -> 4.0
                     (a == GenreBucket.METAL_HARD_ROCK && (c == GenreBucket.ROCK_ALT || c == GenreBucket.JROCK_ANIME_ROCK)) ||
-                        ((a == GenreBucket.ROCK_ALT || a == GenreBucket.JROCK_ANIME_ROCK) && c == GenreBucket.METAL_HARD_ROCK) -> 18.0
-                    (a == GenreBucket.INDONESIAN_POP_INDIE && c == GenreBucket.WESTERN_POP_RNB) ||
-                        (a == GenreBucket.WESTERN_POP_RNB && c == GenreBucket.INDONESIAN_POP_INDIE) -> 12.0
+                        ((a == GenreBucket.ROCK_ALT || a == GenreBucket.JROCK_ANIME_ROCK) && c == GenreBucket.METAL_HARD_ROCK) -> 4.0
+                    (a == GenreBucket.INDONESIAN_POP_INDIE && (c == GenreBucket.WESTERN_POP_RNB || c == GenreBucket.ROCK_ALT)) ||
+                        ((a == GenreBucket.WESTERN_POP_RNB || a == GenreBucket.ROCK_ALT) && c == GenreBucket.INDONESIAN_POP_INDIE) -> 2.0
                     (a == GenreBucket.WESTERN_POP_RNB && c == GenreBucket.ROCK_ALT) ||
-                        (a == GenreBucket.ROCK_ALT && c == GenreBucket.WESTERN_POP_RNB) -> 4.0
+                        (a == GenreBucket.ROCK_ALT && c == GenreBucket.WESTERN_POP_RNB) -> 2.0
                     else -> -55.0
                 }
                 if (pairScore > best) best = pairScore
@@ -899,7 +901,7 @@ object RadioQueueEngine {
 
         score += when {
             anchor.scene == cand.scene -> {
-                if (anchor.scene == ScriptScene.LATIN_GLOBAL) 5.0 else 15.0
+                if (anchor.scene == ScriptScene.LATIN_GLOBAL) 1.5 else 3.0
             }
             anchor.scene == ScriptScene.JAPANESE && cand.scene == ScriptScene.INDONESIAN -> -45.0
             anchor.scene == ScriptScene.KOREAN && cand.scene == ScriptScene.INDONESIAN -> -30.0
@@ -910,9 +912,9 @@ object RadioQueueEngine {
         }
 
         score += when {
-            anchor.variant == cand.variant -> 10.0
+            anchor.variant == cand.variant -> 3.0
             anchor.variant == ArrangementVariant.STUDIO && cand.variant == ArrangementVariant.REMIX -> -45.0
-            anchor.variant == ArrangementVariant.STUDIO && cand.variant == ArrangementVariant.LIVE -> -15.0
+            anchor.variant == ArrangementVariant.STUDIO && cand.variant == ArrangementVariant.LIVE -> -12.0
             else -> 0.0
         }
 
@@ -922,12 +924,12 @@ object RadioQueueEngine {
             if (candArtistIds.any { it in anchor.similarArtistIds } ||
                 candArtistNames.any { it in anchor.similarArtistNames }
             ) {
-                score += 25.0
+                score += 5.0
             }
         }
 
         if (candSong.videoId in relatedSongIds) {
-            score += 12.0
+            score += 2.0
         }
 
         return score

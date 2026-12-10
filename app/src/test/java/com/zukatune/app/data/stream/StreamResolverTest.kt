@@ -2,6 +2,8 @@ package com.zukatune.app.data.stream
 
 import com.zukatune.app.model.AudioQuality
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StreamResolverTest {
@@ -24,5 +26,19 @@ class StreamResolverTest {
     fun `extracts expire epoch seconds from googlevideo URL`() {
         val url = "https://rr1---sn.googlevideo.com/videoplayback?expire=1799999999&itag=251&mime=audio%2Fwebm"
         assertEquals(1799999999L, StreamResolver.extractExpireParam(url))
+    }
+
+    @Test
+    fun `isDefinitiveUnplayable detects terminal unavailability vs auth or client errors`() {
+        assertTrue(StreamResolver.isDefinitiveUnplayable("UNPLAYABLE", "This video is not available"))
+        assertTrue(StreamResolver.isDefinitiveUnplayable("UNPLAYABLE", "Video ini tidak tersedia"))
+        assertTrue(StreamResolver.isDefinitiveUnplayable("ERROR", "This video is private"))
+        assertTrue(StreamResolver.isDefinitiveUnplayable("ERROR", "Video has been removed due to copyright claim"))
+
+        assertFalse(StreamResolver.isDefinitiveUnplayable("LOGIN_REQUIRED", "Please sign in"))
+        assertFalse(StreamResolver.isDefinitiveUnplayable("UNPLAYABLE", "Sign in to confirm you're not a bot"))
+        assertFalse(StreamResolver.isDefinitiveUnplayable("ERROR", "YouTube is no longer supported in this application or device."))
+        assertFalse(StreamResolver.isDefinitiveUnplayable("OK", null))
+        assertFalse(StreamResolver.isDefinitiveUnplayable("UNPLAYABLE", null))
     }
 }

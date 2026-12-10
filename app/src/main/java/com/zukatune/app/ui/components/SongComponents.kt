@@ -1,7 +1,19 @@
 package com.zukatune.app.ui.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,23 +21,29 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
@@ -48,20 +66,32 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -70,17 +100,28 @@ import com.zukatune.app.R
 import com.zukatune.app.data.db.PlaylistWithSongs
 import com.zukatune.app.model.ArtistAlbum
 import com.zukatune.app.model.ArtistRef
+import com.zukatune.app.model.AudioQuality
 import com.zukatune.app.model.ContentCategory
 import com.zukatune.app.model.Song
 import com.zukatune.app.playback.PlaybackUiState
 import com.zukatune.app.ui.theme.AccentCoral
+import com.zukatune.app.ui.theme.AmoledBlack
 import com.zukatune.app.ui.theme.DividerSubtle
+import com.zukatune.app.ui.theme.FloatingBarGlassBackground
+import com.zukatune.app.ui.theme.LocalThemeSpec
 import com.zukatune.app.ui.theme.SurfaceDark
 import com.zukatune.app.ui.theme.SurfaceElevated
 import com.zukatune.app.ui.theme.TextSecondary
+import com.zukatune.app.ui.theme.pressBounce
+import com.zukatune.app.ui.theme.rememberCoverAmbientPalette
+import dev.chrisbanes.haze.HazeState
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.HorizontalDivider
 import sh.calvin.reorderable.ReorderableItem
@@ -98,6 +139,74 @@ fun formatDurationMs(ms: Long): String {
     val m = totalSec / 60L
     val s = totalSec % 60L
     return "%d:%02d".format(m, s)
+}
+
+data class TrackExtraActions(
+    val onStartRadio: ((Song) -> Unit)? = null,
+    val onShowSongInfo: ((Song) -> Unit)? = null,
+    val onDownloadSong: ((Song) -> Unit)? = null,
+    val onAddToPlaylist: ((Song) -> Unit)? = null
+)
+
+val LocalTrackExtraActions = compositionLocalOf { TrackExtraActions() }
+
+@Composable
+fun SongInfoDialog(
+    song: Song,
+    audioQuality: AudioQuality,
+    isLiked: Boolean,
+    isCached: Boolean,
+    fullPlayCount: Int,
+    onDismiss: () -> Unit
+) {
+    val sourceLabel = when {
+        song.isLocalFile -> "Lokal Perangkat"
+        !song.sourceTrackId.isNullOrBlank() -> "Spotify (Streaming YT Music)"
+        else -> "YouTube Music"
+    }
+    val cacheLabel = when {
+        song.isLocalFile -> "File perangkat"
+        isCached -> "Tersimpan di cache offline"
+        isLiked -> "Disukai (otomatis dipertahankan)"
+        else -> "Belum tersimpan ($fullPlayCount/3 putar penuh tanpa skip)"
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Info Lagu") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SongInfoRow("Judul", song.title)
+                SongInfoRow("Artis", song.artist)
+                if (song.album.isNotBlank()) {
+                    SongInfoRow("Album", song.album)
+                }
+                val durText = formatDurationSec(song.durationSeconds)
+                if (durText.isNotEmpty()) {
+                    SongInfoRow("Durasi", durText)
+                }
+                SongInfoRow("Sumber", sourceLabel)
+                SongInfoRow("ID Track", song.sourceTrackId ?: song.videoId)
+                if (!song.isLocalFile) {
+                    SongInfoRow("Kualitas Audio", audioQuality.label)
+                }
+                SongInfoRow("Status Cache", cacheLabel)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Tutup") }
+        }
+    )
+}
+
+@Composable
+private fun SongInfoRow(label: String, value: String) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+        Text(value, style = MaterialTheme.typography.bodyMedium, color = Color.White)
+    }
 }
 
 fun dispatchArtistNavigation(
@@ -123,13 +232,15 @@ fun CoverArt(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val url = remember(song.videoId, song.thumbnailUrl, decodeSizePx) {
-        song.thumbnailForSize(decodeSizePx)
+    val themeSpec = LocalThemeSpec.current
+    val effectiveDecodePx = minOf(decodeSizePx, themeSpec.maxCoverDecodePx).coerceAtLeast(64)
+    val url = remember(song.videoId, song.thumbnailUrl, effectiveDecodePx) {
+        song.thumbnailForSize(effectiveDecodePx)
     }
-    val request = remember(url, decodeSizePx) {
+    val request = remember(url, effectiveDecodePx) {
         ImageRequest.Builder(context)
             .data(url)
-            .size(Size(decodeSizePx, decodeSizePx))
+            .size(Size(effectiveDecodePx, effectiveDecodePx))
             .build()
     }
 
@@ -333,6 +444,8 @@ fun SongRow(
     onRemoveFromQueue: (() -> Unit)? = null,
     onMoveToNextInQueue: (() -> Unit)? = null,
     onRemoveFromPlaylist: (() -> Unit)? = null,
+    onStartRadio: (() -> Unit)? = null,
+    onShowInfo: (() -> Unit)? = null,
     trailingDragModifier: Modifier? = null,
     modifier: Modifier = Modifier
 ) {
@@ -360,29 +473,56 @@ fun SongRow(
             } else {
                 null
             },
-            onDownload = onDownload,
-            onRemoveDownload = onRemoveDownload
+            onDownload = if (song.isLocalFile) null else onDownload,
+            onRemoveDownload = if (song.isLocalFile) null else onRemoveDownload,
+            onStartRadio = if (song.isLocalFile) null else onStartRadio,
+            onShowInfo = onShowInfo
         )
     }
 
+    val themeSpec = LocalThemeSpec.current
+    val coverSize = if (themeSpec.compactLists) 44.dp else 50.dp
+    val verticalPad = if (themeSpec.compactLists) 5.dp else 8.dp
+    val rowShape = RoundedCornerShape(10.dp)
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .then(
+                if (isPlaying) {
+                    Modifier
+                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                        .clip(rowShape)
+                        .background(AccentCoral.copy(alpha = 0.14f))
+                } else {
+                    Modifier
+                }
+            )
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = if (isPlaying) 8.dp else 16.dp, vertical = verticalPad),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        CoverArt(song = song, decodeSizePx = 200, displaySize = 50.dp, cornerRadius = 8.dp)
+        CoverArt(song = song, decodeSizePx = 200, displaySize = coverSize, cornerRadius = 8.dp)
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = song.title,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = if (isPlaying) FontWeight.Bold else FontWeight.Medium,
-                color = if (isPlaying) AccentCoral else MaterialTheme.colorScheme.onBackground,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (isPlaying) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_volume_up),
+                        contentDescription = "Sedang diputar",
+                        tint = AccentCoral,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                }
+                Text(
+                    text = song.title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (isPlaying) FontWeight.Bold else FontWeight.Medium,
+                    color = if (isPlaying) AccentCoral else MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Spacer(Modifier.height(2.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val dur = formatDurationSec(song.durationSeconds)
@@ -433,12 +573,6 @@ fun SongRow(
             }
         }
 
-        SongDownloadAction(
-            isDownloaded = isDownloaded,
-            isDownloading = isDownloading,
-            onDownload = onDownload
-        )
-
         if (trailingDragModifier != null) {
             Box(
                 modifier = trailingDragModifier
@@ -485,15 +619,47 @@ fun SongActionSheet(
     onAddToPlaylist: (() -> Unit)? = null,
     onOpenArtist: (() -> Unit)? = null,
     onDownload: (() -> Unit)? = null,
-    onRemoveDownload: (() -> Unit)? = null
+    onRemoveDownload: (() -> Unit)? = null,
+    onStartRadio: (() -> Unit)? = null,
+    onShowInfo: (() -> Unit)? = null
 ) {
+    val extraActions = LocalTrackExtraActions.current
+    val effectiveStartRadio = onStartRadio ?: if (!song.isLocalFile) {
+        extraActions.onStartRadio?.let { cb -> { cb(song) } }
+    } else {
+        null
+    }
+    val effectiveShowInfo = onShowInfo ?: extraActions.onShowSongInfo?.let { cb -> { cb(song) } }
+    val effectiveAddToPlaylist = onAddToPlaylist ?: extraActions.onAddToPlaylist?.let { cb -> { cb(song) } }
+    val effectiveDownload = onDownload ?: if (!song.isLocalFile) {
+        extraActions.onDownloadSong?.let { cb -> { cb(song) } }
+    } else {
+        null
+    }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var pendingDeleteConfirm by remember { mutableStateOf<Triple<String, String, () -> Unit>?>(null) }
+
+    pendingDeleteConfirm?.let { (title, message, action) ->
+        ConfirmDeleteDialog(
+            title = title,
+            message = message,
+            onDismiss = { pendingDeleteConfirm = null },
+            onConfirm = {
+                pendingDeleteConfirm = null
+                action()
+            }
+        )
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = SurfaceDark
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .imePadding()
                 .padding(bottom = 20.dp)
@@ -527,6 +693,18 @@ fun SongActionSheet(
 
             HorizontalDivider(color = DividerSubtle, modifier = Modifier.padding(vertical = 6.dp))
 
+            if (effectiveStartRadio != null) {
+                SongActionSheetItem(
+                    iconRes = R.drawable.ic_auto_awesome,
+                    label = "Mulai Radio",
+                    subtitle = "Putar lagu acak dengan nuansa serupa",
+                    tint = AccentCoral,
+                    onClick = {
+                        effectiveStartRadio()
+                        onDismiss()
+                    }
+                )
+            }
             if (onPlayAfterThis != null) {
                 SongActionSheetItem(
                     iconRes = R.drawable.ic_queue_play_next,
@@ -585,8 +763,14 @@ fun SongActionSheet(
                     label = "Hapus dari Playlist Ini",
                     tint = AccentCoral,
                     onClick = {
-                        onRemoveFromPlaylist()
-                        onDismiss()
+                        pendingDeleteConfirm = Triple(
+                            "Hapus dari Playlist?",
+                            "Hapus \"${song.title}\" dari playlist ini?",
+                            {
+                                onRemoveFromPlaylist()
+                                onDismiss()
+                            }
+                        )
                     }
                 )
             }
@@ -602,13 +786,58 @@ fun SongActionSheet(
                     }
                 )
             }
-            if (onAddToPlaylist != null) {
+            if (effectiveAddToPlaylist != null) {
                 SongActionSheetItem(
                     iconVector = Icons.Default.Add,
                     label = "Tambah ke Playlist",
                     onClick = {
-                        onAddToPlaylist()
+                        effectiveAddToPlaylist()
                         onDismiss()
+                    }
+                )
+            }
+            if (!song.isLocalFile) {
+                if (isDownloaded && onRemoveDownload != null) {
+                    SongActionSheetItem(
+                        iconRes = R.drawable.ic_download_done,
+                        label = "Hapus Unduhan Offline",
+                        tint = AccentCoral,
+                        onClick = {
+                            pendingDeleteConfirm = Triple(
+                                "Hapus Unduhan Offline?",
+                                "Hapus \"${song.title}\" dari penyimpanan offline?",
+                                {
+                                    onRemoveDownload()
+                                    onDismiss()
+                                }
+                            )
+                        }
+                    )
+                } else if (isDownloading) {
+                    SongActionSheetItem(
+                        iconRes = R.drawable.ic_download,
+                        label = "Sedang Mengunduh...",
+                        tint = AccentCoral,
+                        onClick = onDismiss
+                    )
+                } else if (effectiveDownload != null) {
+                    SongActionSheetItem(
+                        iconRes = R.drawable.ic_download,
+                        label = "Unduh Lagu",
+                        onClick = {
+                            effectiveDownload()
+                            onDismiss()
+                        }
+                    )
+                }
+            }
+            if (effectiveShowInfo != null) {
+                SongActionSheetItem(
+                    iconVector = Icons.Default.Info,
+                    label = "Info Lagu",
+                    onClick = {
+                        onDismiss()
+                        effectiveShowInfo()
                     }
                 )
             }
@@ -618,26 +847,6 @@ fun SongActionSheet(
                     label = "Buka Artis",
                     onClick = {
                         onOpenArtist()
-                        onDismiss()
-                    }
-                )
-            }
-            if (isDownloaded && onRemoveDownload != null) {
-                SongActionSheetItem(
-                    iconRes = R.drawable.ic_download_done,
-                    label = "Hapus Unduhan Offline",
-                    tint = AccentCoral,
-                    onClick = {
-                        onRemoveDownload()
-                        onDismiss()
-                    }
-                )
-            } else if (!isDownloading && onDownload != null) {
-                SongActionSheetItem(
-                    iconRes = R.drawable.ic_download,
-                    label = "Unduh Lagu",
-                    onClick = {
-                        onDownload()
                         onDismiss()
                     }
                 )
@@ -704,29 +913,311 @@ fun MiniPlayerBar(
     onOpenPlayer: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSkipNext: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onSkipPrevious: (() -> Unit)? = null,
+    hazeState: HazeState? = null,
+    useAppleGlassStyle: Boolean = false
 ) {
     val song = playbackState.currentSong ?: return
+    val themeSpec = LocalThemeSpec.current
+    val useGlassPill = useAppleGlassStyle || themeSpec.isLiquidGlass
+    val isTrueOled = themeSpec.trueOledBlack
+    val isMinimal = themeSpec.isMinimalInstant
     val progress = if (playbackState.durationMs > 0L) {
         (playbackState.positionMs.toFloat() / playbackState.durationMs.toFloat()).coerceIn(0f, 1f)
     } else {
         0f
     }
 
+    if (useGlassPill) {
+        val coverAmbient = rememberCoverAmbientPalette(song = song, enabled = true)
+        val pillShape = RoundedCornerShape(32.dp)
+        val offsetX = remember { Animatable(0f) }
+        val coroutineScope = rememberCoroutineScope()
+        val haptic = LocalHapticFeedback.current
+        val density = LocalDensity.current
+        val swipeThresholdPx = remember(density) { with(density) { 80.dp.toPx() } }
+        val maxDragPx = remember(density) { with(density) { 120.dp.toPx() } }
+        val currentOnSkipNext by rememberUpdatedState(onSkipNext)
+        val currentOnSkipPrev by rememberUpdatedState(onSkipPrevious)
+
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+                    .height(66.dp)
+                    .pointerInput(Unit) {
+                        detectHorizontalDragGestures(
+                            onHorizontalDrag = { change, dragAmount ->
+                                val canPrev = currentOnSkipPrev != null
+                                val proposed = offsetX.value + dragAmount
+                                val adjusted = if (!canPrev && proposed > 0f) proposed * 0.25f else proposed
+                                val clamped = adjusted.coerceIn(-maxDragPx, maxDragPx)
+                                change.consume()
+                                coroutineScope.launch { offsetX.snapTo(clamped) }
+                            },
+                            onDragEnd = {
+                                val cur = offsetX.value
+                                if (cur <= -swipeThresholdPx) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    currentOnSkipNext()
+                                } else if (cur >= swipeThresholdPx && currentOnSkipPrev != null) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    currentOnSkipPrev?.invoke()
+                                }
+                                coroutineScope.launch {
+                                    offsetX.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = spring(
+                                            dampingRatio = Spring.DampingRatioNoBouncy,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        )
+                                    )
+                                }
+                            },
+                            onDragCancel = {
+                                coroutineScope.launch {
+                                    offsetX.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = spring(
+                                            dampingRatio = Spring.DampingRatioNoBouncy,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        )
+                                    )
+                                }
+                            }
+                        )
+                    }
+            ) {
+                if (abs(offsetX.value) > 24f) {
+                    val isRightSwipe = offsetX.value > 0f
+                    Box(
+                        modifier = Modifier
+                            .align(if (isRightSwipe) Alignment.CenterStart else Alignment.CenterEnd)
+                            .padding(horizontal = 18.dp)
+                    ) {
+                        Icon(
+                            painter = painterResource(
+                                if (isRightSwipe) R.drawable.ic_skip_previous else R.drawable.ic_skip_next
+                            ),
+                            contentDescription = null,
+                            tint = AccentCoral.copy(
+                                alpha = (abs(offsetX.value) / swipeThresholdPx).coerceIn(0f, 1f)
+                            ),
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .offset { IntOffset(offsetX.value.roundToInt(), 0) }
+                        .pressBounce(themeSpec.allowPressBounce)
+                        .clip(pillShape)
+                        .clickable(onClick = onOpenPlayer)
+                ) {
+                    FloatingBarGlassBackground(
+                        hazeState = hazeState,
+                        shape = pillShape,
+                        pureBlack = isTrueOled,
+                        tintColor = coverAmbient.primary,
+                        modifier = Modifier.matchParentSize()
+                    )
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .background(
+                                Brush.radialGradient(
+                                    colors = listOf(
+                                        coverAmbient.primary.copy(alpha = 0.26f),
+                                        Color.Transparent
+                                    )
+                                )
+                            )
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(start = 10.dp, end = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier.size(48.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (playbackState.isBuffering && !playbackState.isPlaying) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.fillMaxSize(),
+                                    strokeWidth = 2.5.dp,
+                                    color = AccentCoral,
+                                    trackColor = Color.White.copy(alpha = 0.18f)
+                                )
+                            } else {
+                                val accentColor = AccentCoral
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    val stroke = 2.5.dp.toPx()
+                                    val inset = stroke / 2f
+                                    val arcSize = androidx.compose.ui.geometry.Size(
+                                        size.width - stroke,
+                                        size.height - stroke
+                                    )
+                                    val topLeft = Offset(inset, inset)
+                                    drawArc(
+                                        color = Color.White.copy(alpha = 0.18f),
+                                        startAngle = 0f,
+                                        sweepAngle = 360f,
+                                        useCenter = false,
+                                        topLeft = topLeft,
+                                        size = arcSize,
+                                        style = Stroke(width = stroke, cap = StrokeCap.Round)
+                                    )
+                                    if (progress > 0f) {
+                                        drawArc(
+                                            color = accentColor,
+                                            startAngle = -90f,
+                                            sweepAngle = progress * 360f,
+                                            useCenter = false,
+                                            topLeft = topLeft,
+                                            size = arcSize,
+                                            style = Stroke(width = stroke, cap = StrokeCap.Round)
+                                        )
+                                    }
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(39.dp)
+                                    .clip(CircleShape)
+                                    .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                            ) {
+                                CoverArt(
+                                    song = song,
+                                    decodeSizePx = 200,
+                                    displaySize = 39.dp,
+                                    cornerRadius = 20.dp
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            AnimatedContent(
+                                targetState = song.title,
+                                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                                label = "miniPlayerTitle"
+                            ) { title ->
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = if (themeSpec.allowMarquee) Modifier.basicMarquee() else Modifier
+                                )
+                            }
+                            val subtitle = if (playbackState.isBuffering) "Memuat audio..." else song.artist
+                            AnimatedContent(
+                                targetState = subtitle,
+                                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                                label = "miniPlayerArtist"
+                            ) { artistText ->
+                                Text(
+                                    text = artistText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (playbackState.isBuffering) AccentCoral else Color.White.copy(alpha = 0.72f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = if (themeSpec.allowMarquee) Modifier.basicMarquee() else Modifier
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .pressBounce(themeSpec.allowPressBounce)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.94f))
+                                .clickable(onClick = onTogglePlayPause),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            when {
+                                playbackState.isBuffering && !playbackState.isPlaying -> {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color.Black
+                                    )
+                                }
+                                playbackState.isPlaying -> {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_pause),
+                                        contentDescription = "Jeda",
+                                        tint = Color.Black,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                else -> {
+                                    Icon(
+                                        imageVector = Icons.Default.PlayArrow,
+                                        contentDescription = "Putar",
+                                        tint = Color.Black,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .pressBounce(themeSpec.allowPressBounce)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.12f))
+                                .clickable(onClick = onSkipNext),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_skip_next),
+                                contentDescription = "Berikutnya",
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    val cornerRadius = if (isMinimal) 10.dp else 12.dp
+    val shape = RoundedCornerShape(cornerRadius)
+    val rowVerticalPad = if (isMinimal) 6.dp else 8.dp
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(shape)
             .clickable(onClick = onOpenPlayer),
-        color = SurfaceElevated,
-        tonalElevation = 2.dp
+        shape = shape,
+        color = if (isTrueOled) AmoledBlack else SurfaceElevated,
+        border = if (isTrueOled) BorderStroke(1.dp, DividerSubtle) else null,
+        tonalElevation = if (isTrueOled || isMinimal) 0.dp else 2.dp
     ) {
         Column {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = rowVerticalPad),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 CoverArt(song = song, decodeSizePx = 200, displaySize = 44.dp, cornerRadius = 6.dp)
@@ -820,6 +1311,31 @@ fun CreatePlaylistDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Batal") }
+        }
+    )
+}
+
+@Composable
+fun ConfirmDeleteDialog(
+    title: String,
+    message: String,
+    confirmLabel: String = "Hapus",
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = { Text(message) },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text(confirmLabel, color = AccentCoral)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Batal")
+            }
         }
     )
 }

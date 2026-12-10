@@ -71,4 +71,43 @@ class AccountSourceHierarchyTest {
             )
         )
     }
+
+    @Test
+    fun `when includeLocal is false Beranda and Playlist omit Lokal`() {
+        assertEquals(
+            listOf(AccountSource.YT_MUSIC, AccountSource.SPOTIFY),
+            AccountSourceHierarchy.resolveSlides(
+                ytLoggedIn = true,
+                spotifyLoggedIn = true,
+                includeLocal = false
+            ).map { it.source }
+        )
+        assertEquals(
+            listOf(AccountSource.YT_MUSIC, AccountSource.ADD_ACCOUNT),
+            AccountSourceHierarchy.resolveSlides(
+                ytLoggedIn = true,
+                spotifyLoggedIn = false,
+                includeLocal = false
+            ).map { it.source }
+        )
+        assertEquals(
+            AccountSource.YT_MUSIC,
+            AccountSourceHierarchy.coerceSelection(
+                current = AccountSource.LOCAL,
+                ytLoggedIn = true,
+                spotifyLoggedIn = true,
+                includeLocal = false,
+                allowGuestYtMusic = true
+            )
+        )
+        assertEquals(
+            AccountSource.SPOTIFY,
+            AccountSourceHierarchy.coerceSelection(
+                current = AccountSource.LOCAL,
+                ytLoggedIn = false,
+                spotifyLoggedIn = true,
+                includeLocal = false
+            )
+        )
+    }
 }

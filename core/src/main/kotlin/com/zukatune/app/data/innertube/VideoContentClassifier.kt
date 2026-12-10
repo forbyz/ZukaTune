@@ -26,6 +26,9 @@ object VideoContentClassifier {
     )
 
     private val MV_SHELF_REGEX = Regex("""(?i)\bvideos?\b""")
+    private val VIDEO_SHELF_TITLE_REGEX = Regex(
+        """(?i)(?:\bmusic\s+videos?\b|\bvideo\s+musik\b|\bvideos?\s+for\s+you\b|\bvideo\s+untuk\s+anda\b|\btrending\s+videos?\b|\bofficial\s+videos?\b|^\s*videos?\s*$|^\s*mv\s*$)"""
+    )
     private val MV_TITLE_REGEX = Regex(
         """(?i)(?:\bofficial\s+music\s+video\b|\bmusic\s+video\b|\bofficial\s+video\b|\bm/v\b|\bmv\b|\blyric\s+video\b|\bvisualizer\b|\banimated\s+video\b)"""
     )
@@ -78,6 +81,21 @@ object VideoContentClassifier {
     fun isGameOrAnimeClip(song: Song): Boolean =
         song.contentCategory == ContentCategory.GAME_ANIME_CLIP ||
             classify(song) == ContentCategory.GAME_ANIME_CLIP
+
+    fun isVideoShelfTitle(title: String): Boolean =
+        VIDEO_SHELF_TITLE_REGEX.containsMatchIn(title.trim())
+
+    fun isMusicVideoOrYoutubeVideo(song: Song, shelfTitle: String = ""): Boolean {
+        if (song.isLocalFile) return false
+        if (song.musicVideoType == MusicVideoType.OMV || song.musicVideoType == MusicVideoType.UGC) {
+            return true
+        }
+        val category = classify(song, shelfTitle)
+        if (song.musicVideoType == MusicVideoType.ATV) {
+            return category == ContentCategory.GAME_ANIME_CLIP
+        }
+        return category == ContentCategory.MUSIC_VIDEO || category == ContentCategory.GAME_ANIME_CLIP
+    }
 
     fun cleanVideoTitleForAudioSearch(title: String): String =
         title

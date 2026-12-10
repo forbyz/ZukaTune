@@ -31,8 +31,8 @@ android {
         applicationId = "com.zukatune.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 9
-        versionName = "3.0"
+        versionCode = 11
+        versionName = "4.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -63,6 +63,9 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            if (releaseStoreFilePath.isNotBlank()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
@@ -145,6 +148,7 @@ dependencies {
     implementation(libs.coil.compose)
     implementation(libs.newpipe.extractor)
     implementation(libs.sh.calvin.reorderable)
+    implementation(libs.haze)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

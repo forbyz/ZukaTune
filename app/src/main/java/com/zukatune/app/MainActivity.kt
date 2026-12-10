@@ -13,11 +13,20 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -25,13 +34,21 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.zukatune.app.auth.LoginActivity
 import com.zukatune.app.auth.SpotifyLoginActivity
+import com.zukatune.app.model.Song
 import com.zukatune.app.ui.MainViewModel
+import com.zukatune.app.ui.components.AddToPlaylistDialog
+import com.zukatune.app.ui.components.LocalTrackExtraActions
+import com.zukatune.app.ui.components.SongInfoDialog
+import com.zukatune.app.ui.components.TrackExtraActions
 import com.zukatune.app.ui.screens.ArtistScreen
 import com.zukatune.app.ui.screens.HomeScreen
 import com.zukatune.app.ui.screens.LyricsScreen
 import com.zukatune.app.ui.screens.PlayerScreen
 import com.zukatune.app.ui.screens.RecapScreen
+import com.zukatune.app.ui.theme.AccentColorMode
+import com.zukatune.app.ui.theme.LocalThemeSpec
 import com.zukatune.app.ui.theme.ZukaTuneTheme
+import com.zukatune.app.ui.theme.rememberCoverAmbientPalette
 
 class MainActivity : ComponentActivity() {
 
@@ -87,7 +104,32 @@ class MainActivity : ComponentActivity() {
         handleDeepLinkIntent(intent)
 
         setContent {
-            ZukaTuneTheme {
+            val themeConfig by mainViewModel.themeConfig.collectAsStateWithLifecycle()
+            val playbackState by mainViewModel.playbackState.collectAsStateWithLifecycle()
+            val extractCoverAccent = themeConfig.accentMode == AccentColorMode.DYNAMIC_COVER &&
+                !themeConfig.isBatterySaver
+            val coverAmbient = rememberCoverAmbientPalette(
+                song = playbackState.currentSong,
+                enabled = extractCoverAccent
+            )
+
+            ZukaTuneTheme(
+                themeConfig = themeConfig,
+                dynamicCoverAccent = if (extractCoverAccent) coverAmbient.accent else null
+            ) {
+                val themeSpec = LocalThemeSpec.current
+                LaunchedEffect(themeSpec.preset, themeSpec.trueOledBlack) {
+                    val barStyle = when {
+                        themeSpec.trueOledBlack -> SystemBarStyle.dark(android.graphics.Color.BLACK)
+                        themeSpec.isMinimalInstant -> SystemBarStyle.dark(android.graphics.Color.parseColor("#0A0A0D"))
+                        else -> SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    }
+                    enableEdgeToEdge(
+                        statusBarStyle = barStyle,
+                        navigationBarStyle = barStyle
+                    )
+                }
+
                 val navController = rememberNavController()
 
                 fun navigateToArtist(name: String, browseId: String?) {
@@ -114,10 +156,59 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                NavHost(
-                    navController = navController,
-                    startDestination = ROUTE_HOME
+                val likedIds by mainViewModel.likedVideoIds.collectAsStateWithLifecycle()
+                val cachedIds by mainViewModel.cachedVideoIds.collectAsStateWithLifecycle()
+                val audioQuality by mainViewModel.audioQuality.collectAsStateWithLifecycle()
+                val playlists by mainViewModel.playlists.collectAsStateWithLifecycle()
+                var songForInfoDialog by remember { mutableStateOf<Song?>(null) }
+                var songForPlaylistDialogGlobal by remember { mutableStateOf<Song?>(null) }
+
+                songForInfoDialog?.let { infoSong ->
+                    SongInfoDialog(
+                        song = infoSong,
+                        audioQuality = audioQuality,
+                        isLiked = infoSong.videoId in likedIds,
+                        isCached = infoSong.videoId in cachedIds,
+                        fullPlayCount = mainViewModel.getFullPlayCount(infoSong.videoId),
+                        onDismiss = { songForInfoDialog = null }
+                    )
+                }
+
+                songForPlaylistDialogGlobal?.let { plSong ->
+                    AddToPlaylistDialog(
+                        song = plSong,
+                        playlists = playlists,
+                        onDismiss = { songForPlaylistDialogGlobal = null },
+                        onSelectPlaylist = { playlistId -> mainViewModel.addSongToPlaylist(playlistId, plSong) },
+                        onCreateNewPlaylist = { name -> mainViewModel.createPlaylist(name, initialSong = plSong) }
+                    )
+                }
+
+                CompositionLocalProvider(
+                    LocalTrackExtraActions provides TrackExtraActions(
+                        onStartRadio = mainViewModel::startSongRadio,
+                        onShowSongInfo = { songForInfoDialog = it },
+                        onDownloadSong = mainViewModel::downloadSong,
+                        onAddToPlaylist = { songForPlaylistDialogGlobal = it }
+                    )
                 ) {
+                    val transitionMs = themeSpec.navTransitionDurationMs
+                    NavHost(
+                        navController = navController,
+                        startDestination = ROUTE_HOME,
+                        enterTransition = {
+                            if (themeSpec.enableAnimations) fadeIn(tween(transitionMs)) else EnterTransition.None
+                        },
+                        exitTransition = {
+                            if (themeSpec.enableAnimations) fadeOut(tween(200)) else ExitTransition.None
+                        },
+                        popEnterTransition = {
+                            if (themeSpec.enableAnimations) fadeIn(tween(transitionMs)) else EnterTransition.None
+                        },
+                        popExitTransition = {
+                            if (themeSpec.enableAnimations) fadeOut(tween(200)) else ExitTransition.None
+                        }
+                    ) {
                     composable(ROUTE_HOME) {
                         HomeScreen(
                             viewModel = mainViewModel,
@@ -147,7 +238,29 @@ class MainActivity : ComponentActivity() {
                             }
                         )
                     }
-                    composable(ROUTE_PLAYER) {
+                    composable(
+                        route = ROUTE_PLAYER,
+                        enterTransition = {
+                            if (themeSpec.enableAnimations) {
+                                slideIntoContainer(
+                                    towards = AnimatedContentTransitionScope.SlideDirection.Up,
+                                    animationSpec = tween(280)
+                                ) + fadeIn(tween(220))
+                            } else {
+                                EnterTransition.None
+                            }
+                        },
+                        popExitTransition = {
+                            if (themeSpec.enableAnimations) {
+                                slideOutOfContainer(
+                                    towards = AnimatedContentTransitionScope.SlideDirection.Down,
+                                    animationSpec = tween(260)
+                                ) + fadeOut(tween(200))
+                            } else {
+                                ExitTransition.None
+                            }
+                        }
+                    ) {
                         PlayerScreen(
                             viewModel = mainViewModel,
                             onBack = { navController.popBackStack() },
@@ -204,6 +317,7 @@ class MainActivity : ComponentActivity() {
                             onOpenArtist = ::navigateToArtist
                         )
                     }
+                }
                 }
             }
         }

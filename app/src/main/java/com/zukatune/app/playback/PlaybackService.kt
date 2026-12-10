@@ -16,7 +16,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.CacheDataSource
@@ -24,6 +26,8 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ShuffleOrder
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -36,20 +40,30 @@ import com.zukatune.app.data.db.PlayEventEntity
 import com.zukatune.app.data.innertube.VideoContentClassifier
 import com.zukatune.app.data.network.NetworkClient
 import com.zukatune.app.data.stream.ChunkedAudioDataSource
+import com.zukatune.app.data.stream.UnplayableStreamException
 import com.zukatune.app.model.ArtistSummary
+import com.zukatune.app.model.CacheRetentionPolicy
+import com.zukatune.app.model.MusicVideoType
+import com.zukatune.app.model.NextResult
 import com.zukatune.app.model.QueueMode
 import com.zukatune.app.model.RelatedContext
 import com.zukatune.app.model.RelatedPlaylistRef
 import com.zukatune.app.model.Song
+import com.zukatune.app.model.SpotifyTrack
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -74,6 +88,7 @@ class PlaybackService : MediaSessionService() {
     // Session-scoped Auto-Radio state (reset whenever QueueSession.sessionId changes)
     private var radioJob: Job? = null
     private var activeSessionId: Long = -1L
+    private var sessionRadioSeedVideoId: String? = null
     private var sessionContinuationToken: String? = null
     private var sessionAutomixPlaylistId: String? = null
     private var sessionRelatedContext: RelatedContext? = null
@@ -90,6 +105,7 @@ class PlaybackService : MediaSessionService() {
     private val lastSourceClientByVideo = ConcurrentHashMap<String, String>()
     private val failedClientsByVideo = ConcurrentHashMap<String, MutableSet<String>>()
     private val transientRetriesByVideo = ConcurrentHashMap<String, Int>()
+    private val failedFallbackVideoIdsByEntry = ConcurrentHashMap<String, MutableSet<String>>()
     private var recoveryJob: Job? = null
     private var pendingNetworkRecovery: Boolean = false
     private var connectivityManager: ConnectivityManager? = null
@@ -145,6 +161,86 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    // Strict cache-retention tracker: requires full unskipped duration (>= 3x) unless liked or manually downloaded
+    private var cacheTrackId: String? = null
+    private var cacheTrackIsLocal: Boolean = false
+    private var cacheTrackStartedNearZero: Boolean = false
+    private var cacheTrackWasSeeked: Boolean = false
+    private var cacheTrackAccumulatedMs: Long = 0L
+    private var cacheTrackSegmentStartWallMs: Long = 0L
+    private var cacheTrackDurationMs: Long = 0L
+
+    private fun pauseCacheTrackSegment() {
+        if (cacheTrackSegmentStartWallMs > 0L) {
+            cacheTrackAccumulatedMs += (SystemClock.elapsedRealtime() - cacheTrackSegmentStartWallMs).coerceAtLeast(0L)
+            cacheTrackSegmentStartWallMs = 0L
+        }
+    }
+
+    private fun startCacheTrackerFor(song: Song, startPosMs: Long, durationMs: Long, isPlaying: Boolean) {
+        cacheTrackId = song.videoId
+        cacheTrackIsLocal = song.isLocalFile
+        cacheTrackStartedNearZero = startPosMs <= CacheRetentionPolicy.START_TOLERANCE_MS
+        cacheTrackWasSeeked = false
+        cacheTrackAccumulatedMs = 0L
+        cacheTrackSegmentStartWallMs = if (isPlaying) SystemClock.elapsedRealtime() else 0L
+        cacheTrackDurationMs = durationMs
+    }
+
+    private fun clearCacheTracker() {
+        cacheTrackId = null
+        cacheTrackIsLocal = false
+        cacheTrackStartedNearZero = false
+        cacheTrackWasSeeked = false
+        cacheTrackAccumulatedMs = 0L
+        cacheTrackSegmentStartWallMs = 0L
+        cacheTrackDurationMs = 0L
+    }
+
+    private fun finalizeCacheTrack(
+        container: AppContainer,
+        reachedNaturalEnd: Boolean,
+        nextActiveVideoId: String? = null,
+        detached: Boolean = false
+    ) {
+        pauseCacheTrackSegment()
+        val finishedId = cacheTrackId
+        val wasLocal = cacheTrackIsLocal
+        val startedNearZero = cacheTrackStartedNearZero
+        val wasSeeked = cacheTrackWasSeeked
+        val playedMs = cacheTrackAccumulatedMs
+        val durMs = cacheTrackDurationMs
+        clearCacheTracker()
+
+        if (finishedId.isNullOrBlank() || wasLocal) return
+        if (container.isCachingDisabled()) return
+
+        val qualified = CacheRetentionPolicy.qualifiesAsFullUnskippedPlay(
+            startedNearZero = startedNearZero,
+            wasSeekedOrSkipped = wasSeeked,
+            reachedNaturalEnd = reachedNaturalEnd,
+            accumulatedPlayMs = playedMs,
+            durationMs = durMs
+        )
+        if (qualified) {
+            container.incrementFullPlayCount(finishedId)
+        }
+
+        if (finishedId == nextActiveVideoId) return
+
+        if (detached) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                delay(150L)
+                runCatching { container.evictSongCacheIfNotEligible(finishedId) }
+            }
+        } else {
+            serviceScope.launch(Dispatchers.IO) {
+                delay(150L)
+                runCatching { container.evictSongCacheIfNotEligible(finishedId) }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         val container = (application as ZukaTuneApp).container
@@ -181,7 +277,13 @@ class PlaybackService : MediaSessionService() {
             val excluded = failedClientsByVideo[videoId]?.toSet().orEmpty()
             val resolved = runBlocking {
                 container.streamResolver.resolve(videoId, quality, excludeClients = excluded)
-            } ?: throw IOException("Gagal memuat stream audio untuk $videoId")
+            } ?: run {
+                if (container.streamResolver.isKnownUnplayable(videoId)) {
+                    throw UnplayableStreamException(videoId, "Audio tidak tersedia untuk $videoId")
+                } else {
+                    throw IOException("Gagal memuat stream audio untuk $videoId")
+                }
+            }
 
             lastSourceClientByVideo[videoId] = resolved.sourceClient
             val headers = buildMap {
@@ -215,13 +317,36 @@ class PlaybackService : MediaSessionService() {
                 .build()
         }
 
+        val cachingAwareFactory = DataSource.Factory {
+            if (container.isCachingDisabled()) {
+                resolvingUpstreamFactory.createDataSource()
+            } else {
+                keyInjectingFactory.createDataSource()
+            }
+        }
+
+        val dataSourceFactory = DefaultDataSource.Factory(this, cachingAwareFactory)
+
         val audioAttributes = AudioAttributes.Builder()
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .setUsage(C.USAGE_MEDIA)
             .build()
 
+        val loadErrorHandlingPolicy = object : DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                if (hasCause<UnplayableStreamException>(loadErrorInfo.exception)) {
+                    return C.TIME_UNSET
+                }
+                return super.getRetryDelayMsFor(loadErrorInfo)
+            }
+        }
+
         val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(keyInjectingFactory))
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(this)
+                    .setDataSourceFactory(dataSourceFactory)
+                    .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
+            )
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
@@ -250,6 +375,12 @@ class PlaybackService : MediaSessionService() {
         serviceScope.launch {
             container.queueSession.collectLatest { session ->
                 syncRadioSession(session.sessionId)
+                if (!session.hasPendingExternalTracks && (container.autoplayEnabled.value || session.forceRadio)) {
+                    val cur = player.currentMediaItem?.let(MediaItemMapper::toSong)
+                    if (cur != null) {
+                        maybeAppendAutoRadio(player, cur)
+                    }
+                }
             }
         }
 
@@ -277,11 +408,12 @@ class PlaybackService : MediaSessionService() {
         serviceScope.launch {
             container.autoplayEnabled.collectLatest { enabled ->
                 if (!enabled) {
+                    container.clearForceRadio(container.queueSession.value.sessionId)
                     container.playbackQueueBridge?.clearUpcomingAutoRadio()
                 } else {
                     val cur = player.currentMediaItem?.let(MediaItemMapper::toSong)
                     if (cur != null) {
-                        maybeAppendAutoRadio(player, cur)
+                        maybeAppendAutoRadio(player, cur, forceGenerate = true)
                     }
                 }
             }
@@ -293,6 +425,11 @@ class PlaybackService : MediaSessionService() {
                 recoveryJob?.cancel()
                 pendingNetworkRecovery = false
                 flushRecapEventIfEligible(container)
+                finalizeCacheTrack(
+                    container = container,
+                    reachedNaturalEnd = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO,
+                    nextActiveVideoId = mediaItem?.mediaId
+                )
                 val item = mediaItem ?: run {
                     container.playbackHistoryReporter.onTrackEnded(
                         player.currentPosition.coerceAtLeast(0L)
@@ -304,6 +441,15 @@ class PlaybackService : MediaSessionService() {
                 val song = MediaItemMapper.toSong(item)
                 if (song.videoId.isBlank()) return
 
+                val trackDurationMs = resolveTrackDurationMs(player, song)
+                val startPosMs = player.currentPosition.coerceAtLeast(0L)
+                startCacheTrackerFor(
+                    song = song,
+                    startPosMs = startPosMs,
+                    durationMs = trackDurationMs,
+                    isPlaying = player.isPlaying
+                )
+
                 recapSong = song
                 recapAccumulatedMs = 0L
                 recapSegmentStartWallMs = if (player.isPlaying) SystemClock.elapsedRealtime() else 0L
@@ -312,8 +458,6 @@ class PlaybackService : MediaSessionService() {
                 transientRetriesByVideo.remove(song.videoId)
                 container.coilBitmapLoader.registerSongArtwork(song)
 
-                val trackDurationMs = resolveTrackDurationMs(player, song)
-                val startPosMs = player.currentPosition.coerceAtLeast(0L)
                 trackedVideoId = song.videoId
                 trackedAnchorPosMs = startPosMs
                 trackedAnchorWallMs = SystemClock.elapsedRealtime()
@@ -364,11 +508,16 @@ class PlaybackService : MediaSessionService() {
                     if (recapSong != null && recapSegmentStartWallMs == 0L) {
                         recapSegmentStartWallMs = SystemClock.elapsedRealtime()
                     }
+                    if (cacheTrackId != null && cacheTrackSegmentStartWallMs == 0L) {
+                        cacheTrackSegmentStartWallMs = SystemClock.elapsedRealtime()
+                    }
                 } else {
                     pauseRecapSegment()
+                    pauseCacheTrackSegment()
                 }
                 if (player.duration > 0L) {
                     trackedDurationMs = player.duration
+                    cacheTrackDurationMs = player.duration
                 }
                 container.playbackHistoryReporter.onIsPlayingChanged(isPlaying, posMs)
                 refreshNotificationLyrics()
@@ -391,14 +540,28 @@ class PlaybackService : MediaSessionService() {
                     oldVideoId == newVideoId
                 ) {
                     flushRecapEventIfEligible(container)
+                    finalizeCacheTrack(
+                        container = container,
+                        reachedNaturalEnd = true,
+                        nextActiveVideoId = newVideoId
+                    )
                     player.currentMediaItem?.let(MediaItemMapper::toSong)?.takeIf { it.videoId.isNotBlank() }?.let { song ->
                         recapSong = song
                         recapAccumulatedMs = 0L
                         recapSegmentStartWallMs = if (player.isPlaying) SystemClock.elapsedRealtime() else 0L
+                        startCacheTrackerFor(
+                            song = song,
+                            startPosMs = 0L,
+                            durationMs = resolveTrackDurationMs(player, song),
+                            isPlaying = player.isPlaying
+                        )
                     }
                 } else if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                     val oldPos = oldPosition.positionMs.coerceAtLeast(0L)
                     val newPos = newPosition.positionMs.coerceAtLeast(0L)
+                    if (!oldVideoId.isNullOrBlank() && oldVideoId == newVideoId && newVideoId == cacheTrackId) {
+                        cacheTrackWasSeeked = true
+                    }
                     trackedAnchorPosMs = newPos
                     trackedAnchorWallMs = SystemClock.elapsedRealtime()
                     container.playbackHistoryReporter.onSeeked(oldPos, newPos)
@@ -415,12 +578,16 @@ class PlaybackService : MediaSessionService() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
                     pendingNetworkRecovery = false
-                    player.currentMediaItem?.mediaId?.let { transientRetriesByVideo.remove(it) }
+                    player.currentMediaItem?.let { item ->
+                        transientRetriesByVideo.remove(item.mediaId)
+                        failedFallbackVideoIdsByEntry.remove(entryKeyFor(MediaItemMapper.toSong(item)))
+                    }
                     if (player.currentMediaItem?.mediaId == trackedVideoId) {
                         trackedAnchorPosMs = player.currentPosition.coerceAtLeast(0L)
                         trackedAnchorWallMs = SystemClock.elapsedRealtime()
                         if (player.duration > 0L) {
                             trackedDurationMs = player.duration
+                            cacheTrackDurationMs = player.duration
                         }
                     }
                     if (transitionTimestampMs > 0L) {
@@ -431,8 +598,26 @@ class PlaybackService : MediaSessionService() {
                     }
                     preloadUpcoming(player)
                 }
-                if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) {
+                if (playbackState == Player.STATE_ENDED) {
                     flushRecapEventIfEligible(container)
+                    finalizeCacheTrack(
+                        container = container,
+                        reachedNaturalEnd = true,
+                        nextActiveVideoId = null
+                    )
+                    container.playbackHistoryReporter.onTrackEnded(
+                        player.currentPosition.coerceAtLeast(0L)
+                    )
+                    lyricsNotifier.clear()
+                } else if (playbackState == Player.STATE_IDLE) {
+                    flushRecapEventIfEligible(container)
+                    if (player.mediaItemCount == 0) {
+                        finalizeCacheTrack(
+                            container = container,
+                            reachedNaturalEnd = false,
+                            nextActiveVideoId = null
+                        )
+                    }
                     container.playbackHistoryReporter.onTrackEnded(
                         player.currentPosition.coerceAtLeast(0L)
                     )
@@ -441,10 +626,27 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                val videoId = player.currentMediaItem?.mediaId ?: return
+                val curItem = player.currentMediaItem ?: return
+                val song = MediaItemMapper.toSong(curItem)
+                if (song.isLocalFile) {
+                    Log.e(TAG, "Local playback error for ${curItem.mediaId}: ${error.errorCodeName}", error)
+                    lyricsNotifier.clear()
+                    return
+                }
+                val videoId = curItem.mediaId
                 val currentIndex = player.currentMediaItemIndex
                 if (currentIndex == C.INDEX_UNSET) return
                 val resumePos = player.currentPosition.coerceAtLeast(0L)
+
+                if (hasCause<UnplayableStreamException>(error)) {
+                    Log.w(TAG, "Unplayable stream for $videoId (${song.title}); attempting fallback recovery")
+                    if (tryRecoverUnplayableTrack(player, container, song, currentIndex)) {
+                        return
+                    }
+                    Log.e(TAG, "Unplayable stream recovery limit reached for $videoId: ${error.errorCodeName}", error)
+                    lyricsNotifier.clear()
+                    return
+                }
 
                 val httpErr = findHttpStatusException(error)
                 val statusCode = httpErr?.responseCode
@@ -491,6 +693,11 @@ class PlaybackService : MediaSessionService() {
                         scheduleDelayedRecovery(player, videoId, currentIndex, resumePos, delayMs)
                         return
                     }
+                }
+
+                if (isNetworkConnected() && tryRecoverUnplayableTrack(player, container, song, currentIndex)) {
+                    Log.w(TAG, "Retries exhausted for $videoId; attempting last-resort fallback recovery")
+                    return
                 }
 
                 Log.e(TAG, "Playback error for $videoId: ${error.errorCodeName}", error)
@@ -561,22 +768,22 @@ class PlaybackService : MediaSessionService() {
             if (fromIndex !in 0 until count || toIndex !in 0 until count) return
             if (fromIndex == toIndex || fromIndex == currentIdx || toIndex == currentIdx) return
 
-            val shuffleEnabled = player.shuffleModeEnabled
-            val oldOrder = if (shuffleEnabled) readShuffleTraversalOrder(player) else emptyList()
-            player.moveMediaItem(fromIndex, toIndex)
-            if (shuffleEnabled && oldOrder.isNotEmpty()) {
-                val remapped = oldOrder.map { oldIdx ->
-                    when {
-                        oldIdx == fromIndex -> toIndex
-                        fromIndex < toIndex && oldIdx in (fromIndex + 1)..toIndex -> oldIdx - 1
-                        fromIndex > toIndex && oldIdx in toIndex until fromIndex -> oldIdx + 1
-                        else -> oldIdx
-                    }
+            if (player.shuffleModeEnabled) {
+                val order = readShuffleTraversalOrder(player).toMutableList()
+                val fromPos = order.indexOf(fromIndex)
+                val toPos = order.indexOf(toIndex)
+                if (fromPos >= 0 && toPos >= 0 && fromPos != toPos) {
+                    order.removeAt(fromPos)
+                    order.add(toPos, fromIndex)
+                    player.setShuffleOrder(
+                        ShuffleOrder.DefaultShuffleOrder(order.toIntArray(), System.currentTimeMillis())
+                    )
+                    preloadUpcoming(player)
                 }
-                player.setShuffleOrder(
-                    ShuffleOrder.DefaultShuffleOrder(remapped.toIntArray(), System.currentTimeMillis())
-                )
+                return
             }
+
+            player.moveMediaItem(fromIndex, toIndex)
             preloadUpcoming(player)
         }
 
@@ -648,15 +855,36 @@ class PlaybackService : MediaSessionService() {
         override fun clearUpcomingAutoRadio() {
             radioJob?.cancel()
             radioJob = null
+            sessionRadioSeedVideoId = null
+            sessionContinuationToken = null
+            sessionAutomixPlaylistId = null
+            sessionRelatedContext = null
+            sessionRelatedFetched = false
+            sessionInitialSeedFetched = false
+            sessionFetchedKeys.clear()
             sessionCandidateBuffer.clear()
+            sessionFetchedArtistIds.clear()
+            sessionFetchedPlaylistIds.clear()
+            sessionReanchoredVideoIds.clear()
+            sessionVerifiedAnchorSongs.clear()
             val curIdx = player.currentMediaItemIndex
             val queue = readPlayerQueue(player)
-            val indicesToRemove = (queue.lastIndex downTo (curIdx + 1).coerceAtLeast(0))
-                .filter { queue[it].isAutoRadio }
-            if (indicesToRemove.isEmpty()) return
+            if (queue.isEmpty()) return
 
             val shuffleEnabled = player.shuffleModeEnabled
             val oldOrder = if (shuffleEnabled) readShuffleTraversalOrder(player) else emptyList()
+            val indicesToRemove = if (shuffleEnabled && oldOrder.isNotEmpty()) {
+                val curPos = oldOrder.indexOf(curIdx)
+                val upcoming = if (curPos >= 0) oldOrder.drop(curPos + 1) else oldOrder
+                upcoming
+                    .filter { it in queue.indices && it != curIdx && queue[it].isAutoRadio }
+                    .sortedDescending()
+            } else {
+                (queue.lastIndex downTo (curIdx + 1).coerceAtLeast(0))
+                    .filter { it != curIdx && queue[it].isAutoRadio }
+            }
+            if (indicesToRemove.isEmpty()) return
+
             val removedSet = indicesToRemove.toHashSet()
             for (idx in indicesToRemove) {
                 player.removeMediaItem(idx)
@@ -799,6 +1027,108 @@ class PlaybackService : MediaSessionService() {
         player.play()
     }
 
+    private fun entryKeyFor(song: Song): String =
+        song.sourceTrackId?.takeIf { it.isNotBlank() } ?: song.queueEntryId.ifBlank { song.videoId }
+
+    private fun tryRecoverUnplayableTrack(
+        player: ExoPlayer,
+        container: AppContainer,
+        song: Song,
+        expectedIndex: Int
+    ): Boolean {
+        val entryKey = entryKeyFor(song)
+        val attempted = failedFallbackVideoIdsByEntry.computeIfAbsent(entryKey) {
+            ConcurrentHashMap.newKeySet()
+        }
+        attempted.add(song.videoId)
+        if (attempted.size > 3) {
+            return false
+        }
+        val excludeSnapshot = attempted.toSet()
+
+        recoveryJob?.cancel()
+        recoveryJob = serviceScope.launch {
+            val replacement = withContext(Dispatchers.IO) {
+                val sourceTrackId = song.sourceTrackId?.takeIf { it.isNotBlank() }
+                if (sourceTrackId != null) {
+                    container.spotifyTrackMatcher.invalidate(sourceTrackId)
+                    runCatching { container.database.spotifyTrackMapDao().deleteByVideoId(song.videoId) }
+                    val artistList = song.resolvedArtists().map { it.name }.ifEmpty {
+                        listOf(song.artist).filter { it.isNotBlank() }
+                    }
+                    val spTrack = SpotifyTrack(
+                        id = sourceTrackId,
+                        title = song.title,
+                        artist = song.artist,
+                        artists = artistList,
+                        album = song.album,
+                        durationMs = (song.durationSeconds * 1000).coerceAtLeast(0),
+                        thumbnailUrl = song.thumbnailUrl
+                    )
+                    runCatching {
+                        container.spotifyTrackMatcher.resolve(
+                            track = spTrack,
+                            verifyPlayable = true,
+                            excludeVideoIds = excludeSnapshot
+                        )
+                    }.getOrNull()
+                } else {
+                    val counterpart = song.counterpartVideoId?.takeIf {
+                        it.isNotBlank() && it !in excludeSnapshot
+                    }
+                    val counterpartPlayable = if (counterpart != null) {
+                        runCatching {
+                            container.streamResolver.resolve(counterpart, container.audioQuality.value) != null
+                        }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                    if (counterpartPlayable && counterpart != null) {
+                        song.copy(videoId = counterpart)
+                    } else {
+                        runCatching {
+                            container.spotifyTrackMatcher.findPlayableAlternative(
+                                title = song.title,
+                                artist = song.artist,
+                                durationSeconds = song.durationSeconds,
+                                excludeVideoIds = excludeSnapshot
+                            )
+                        }.getOrNull()
+                    }
+                }
+            }
+
+            if (player.currentMediaItemIndex != expectedIndex ||
+                player.currentMediaItem?.mediaId != song.videoId
+            ) {
+                return@launch
+            }
+
+            if (replacement != null &&
+                replacement.videoId.isNotBlank() &&
+                replacement.videoId !in attempted
+            ) {
+                val swapped = song.copy(
+                    videoId = replacement.videoId,
+                    durationSeconds = if (song.durationSeconds > 0) song.durationSeconds else replacement.durationSeconds,
+                    musicVideoType = replacement.musicVideoType,
+                    contentCategory = replacement.contentCategory
+                )
+                failedClientsByVideo.remove(song.videoId)
+                transientRetriesByVideo.remove(song.videoId)
+                Log.i(TAG, "Recovered unplayable ${song.videoId} -> ${swapped.videoId} (${swapped.title})")
+                player.replaceMediaItem(expectedIndex, MediaItemMapper.toMediaItem(swapped))
+                player.seekTo(expectedIndex, 0L)
+                player.prepare()
+                player.play()
+            } else {
+                Log.w(TAG, "No playable replacement found for ${song.videoId} (${song.title})")
+                notificationLyricsManager?.clear()
+            }
+        }
+        return true
+    }
+
     private fun scheduleDelayedRecovery(
         player: ExoPlayer,
         expectedVideoId: String,
@@ -868,7 +1198,9 @@ class PlaybackService : MediaSessionService() {
             val nextItem = player.getMediaItemAt(nextIndex)
             val nextSong = MediaItemMapper.toSong(nextItem)
             if (nextSong.videoId.isNotBlank()) {
-                container.streamResolver.preloadNext(nextSong.videoId, container.audioQuality.value)
+                if (!nextSong.isLocalFile) {
+                    container.streamResolver.preloadNext(nextSong.videoId, container.audioQuality.value)
+                }
                 container.coilBitmapLoader.preloadArtwork(nextSong)
             }
         }
@@ -879,6 +1211,7 @@ class PlaybackService : MediaSessionService() {
         activeSessionId = sessionId
         radioJob?.cancel()
         radioJob = null
+        sessionRadioSeedVideoId = null
         sessionContinuationToken = null
         sessionAutomixPlaylistId = null
         sessionRelatedContext = null
@@ -998,21 +1331,154 @@ class PlaybackService : MediaSessionService() {
         expanded
     }
 
-    private fun maybeAppendAutoRadio(player: ExoPlayer, currentSong: Song) {
-        val container = (application as ZukaTuneApp).container
-        if (!container.autoplayEnabled.value) return
-        if (player.repeatMode != Player.REPEAT_MODE_OFF) return
+    private fun countRemainingUpcoming(player: ExoPlayer): Int {
+        val count = player.mediaItemCount
+        val curIdx = player.currentMediaItemIndex
+        if (count == 0 || curIdx == C.INDEX_UNSET) return 0
+        if (player.shuffleModeEnabled) {
+            val order = readShuffleTraversalOrder(player)
+            val curPos = order.indexOf(curIdx)
+            if (curPos >= 0) return (order.lastIndex - curPos).coerceAtLeast(0)
+        }
+        return (count - 1 - curIdx).coerceAtLeast(0)
+    }
 
+    private fun countRemainingNonRadio(player: ExoPlayer): Int {
+        val count = player.mediaItemCount
+        val curIdx = player.currentMediaItemIndex
+        if (count == 0 || curIdx == C.INDEX_UNSET) return 0
+        val upcomingIndices = if (player.shuffleModeEnabled) {
+            val order = readShuffleTraversalOrder(player)
+            val curPos = order.indexOf(curIdx)
+            if (curPos >= 0) order.drop(curPos + 1) else emptyList()
+        } else {
+            ((curIdx + 1) until count).toList()
+        }
+        return upcomingIndices.count { idx ->
+            idx in 0 until count && !MediaItemMapper.toSong(player.getMediaItemAt(idx)).isAutoRadio
+        }
+    }
+
+    private fun countUpcomingAutoRadio(player: ExoPlayer): Int {
+        val count = player.mediaItemCount
+        val curIdx = player.currentMediaItemIndex
+        if (count == 0 || curIdx == C.INDEX_UNSET) return 0
+        val upcomingIndices = if (player.shuffleModeEnabled) {
+            val order = readShuffleTraversalOrder(player)
+            val curPos = order.indexOf(curIdx)
+            if (curPos >= 0) order.drop(curPos + 1) else emptyList()
+        } else {
+            ((curIdx + 1) until count).toList()
+        }
+        return upcomingIndices.count { idx ->
+            idx in 0 until count && MediaItemMapper.toSong(player.getMediaItemAt(idx)).isAutoRadio
+        }
+    }
+
+    private data class SeedFetchResult(
+        val nextResult: NextResult?,
+        val originNextResult: NextResult?,
+        val relatedContext: RelatedContext?,
+        val albumArtistSongs: List<Song>
+    )
+
+    private data class AutoRadioAppendResult(
+        val appendedCount: Int,
+        val appendedIds: Set<String>,
+        val rejectedIds: Set<String>
+    )
+
+    private fun selectRadioBatch(
+        seedSong: Song,
+        lastTrack: Song,
+        candidates: List<RadioCandidate>,
+        relatedContext: RelatedContext?,
+        existingQueue: List<Song>,
+        recentHistoryIds: Set<String>,
+        preferredArtistName: String?,
+        avoidMusicVideos: Boolean,
+        allowGameClips: Boolean
+    ): List<Song> {
+        val rankedPool = RadioQueueEngine.selectNextBatchFromCandidates(
+            seedSong = seedSong,
+            lastTrack = lastTrack,
+            candidates = candidates,
+            relatedContext = relatedContext,
+            existingQueue = existingQueue,
+            recentHistoryIds = recentHistoryIds,
+            maxCount = (candidates.size.coerceAtMost(RADIO_BATCH_SIZE * 4)).coerceAtLeast(RADIO_BATCH_SIZE),
+            preferredArtistName = preferredArtistName
+        )
+        if (rankedPool.isEmpty()) return emptyList()
+
+        val clipFiltered = if (allowGameClips) {
+            rankedPool
+        } else {
+            rankedPool.filterNot { VideoContentClassifier.isGameOrAnimeClip(it) }
+        }
+        val pool = if (clipFiltered.size >= MIN_HEALTHY_BATCH) clipFiltered else rankedPool
+
+        return if (!avoidMusicVideos) {
+            pool.take(RADIO_BATCH_SIZE * 2)
+        } else {
+            val audioFirst = pool.filterNot { VideoContentClassifier.isMusicVideoOrYoutubeVideo(it) }
+            val videoSupplement = if (audioFirst.size < RADIO_BATCH_SIZE * 2) {
+                pool.filter { VideoContentClassifier.isMusicVideoOrYoutubeVideo(it) }
+            } else {
+                emptyList()
+            }
+            (audioFirst + videoSupplement).take(RADIO_BATCH_SIZE * 2)
+        }
+    }
+
+    private fun maybeAppendAutoRadio(
+        player: ExoPlayer,
+        currentSong: Song,
+        forceGenerate: Boolean = false
+    ) {
+        val container = (application as ZukaTuneApp).container
         val session = container.queueSession.value
-        val remaining = player.mediaItemCount - 1 - player.currentMediaItemIndex
-        val triggerThreshold = if (session.mode == QueueMode.NON_PLAYLIST_RADIO) 4 else 2
-        if (remaining > triggerThreshold) return
+        if (!container.autoplayEnabled.value && !session.forceRadio) return
+        if (player.repeatMode != Player.REPEAT_MODE_OFF) return
+        if (session.hasPendingExternalTracks) return
+
+        val remainingUpcoming = countRemainingUpcoming(player)
+        val remainingNonRadio = countRemainingNonRadio(player)
+        val remainingAutoRadio = countUpcomingAutoRadio(player)
+        if (session.mode == QueueMode.NON_PLAYLIST_RADIO && !session.forceRadio) {
+            if (!forceGenerate && remainingUpcoming > REFILL_THRESHOLD) return
+            if (forceGenerate && remainingAutoRadio >= MIN_HEALTHY_BATCH) return
+        } else if (session.forceRadio) {
+            if (remainingUpcoming > REFILL_THRESHOLD) return
+        } else {
+            // For playlists, albums, and artist queues, never inject in front of user tracks,
+            // and regenerate trailing Auto-Radio immediately when re-enabled or nearing the end.
+            val needsTrailingRadio = remainingAutoRadio == 0 && (forceGenerate || remainingNonRadio <= 15)
+            val needsRefillAfterCollection = remainingNonRadio == 0 && remainingUpcoming <= REFILL_THRESHOLD
+            if (!needsTrailingRadio && !needsRefillAfterCollection) return
+        }
+
+        val preQueue = readPlayerQueue(player)
+        val lastNonRadioTrack = preQueue.lastOrNull { !it.isAutoRadio && !it.isLocalFile }
+        val seedSong = if (session.mode == QueueMode.PLAYLIST) {
+            lastNonRadioTrack ?: session.seedSong?.takeIf { !it.isLocalFile } ?: currentSong
+        } else {
+            session.seedSong?.takeIf { !it.isLocalFile } ?: currentSong
+        }
+        if (seedSong.isLocalFile) return
+
+        val playlistOriginSeed = if (session.mode == QueueMode.PLAYLIST) {
+            session.seedSong?.takeIf { !it.isLocalFile && it.videoId != seedSong.videoId }
+                ?: preQueue.firstOrNull { !it.isAutoRadio && !it.isLocalFile && it.videoId != seedSong.videoId }
+        } else {
+            null
+        }
+        val allowGameClips = VideoContentClassifier.isGameOrAnimeClip(seedSong) ||
+            (playlistOriginSeed?.let { VideoContentClassifier.isGameOrAnimeClip(it) } == true)
 
         syncRadioSession(session.sessionId)
         val capturedSessionId = session.sessionId
         if (radioJob?.isActive == true) return
-
-        val seedSong = session.seedSong ?: currentSong
 
         radioJob = serviceScope.launch {
             val recentHistoryIds = withContext(Dispatchers.IO) {
@@ -1028,94 +1494,190 @@ class PlaybackService : MediaSessionService() {
             val initialQueue = readPlayerQueue(player)
             val initialExcludedIds = initialQueue.mapTo(HashSet()) { it.videoId }.apply {
                 add(seedSong.videoId)
+                playlistOriginSeed?.videoId?.let(::add)
             }
             val initialLastTrack = initialQueue.lastOrNull() ?: currentSong
 
             // Fast path: consume clean buffered YT Music RDAMVM / related candidates before calling continuation
             if (sessionCandidateBuffer.isNotEmpty()) {
                 sessionCandidateBuffer.removeAll { it.song.videoId in initialExcludedIds }
-                val bufferedBatch = RadioQueueEngine.selectNextBatchFromCandidates(
+                val bufferedBatch = selectRadioBatch(
                     seedSong = seedSong,
                     lastTrack = initialLastTrack,
                     candidates = sessionCandidateBuffer,
                     relatedContext = sessionRelatedContext,
                     existingQueue = initialQueue,
                     recentHistoryIds = recentHistoryIds,
-                    maxCount = RADIO_BATCH_SIZE,
-                    preferredArtistName = session.sourceArtistName
+                    preferredArtistName = session.sourceArtistName,
+                    avoidMusicVideos = container.avoidMusicVideos.value,
+                    allowGameClips = allowGameClips
                 )
                 if (bufferedBatch.size >= MIN_HEALTHY_BATCH) {
-                    val pickedIds = bufferedBatch.mapTo(HashSet()) { it.videoId }
-                    sessionCandidateBuffer.removeAll { it.song.videoId in pickedIds }
-                    appendRadioSongs(
+                    val outcome = appendRadioSongs(
                         player = player,
                         container = container,
                         songs = bufferedBatch,
                         sessionId = capturedSessionId,
                         seedSong = seedSong,
-                        poolSummary = "buffer-only(${sessionCandidateBuffer.size} left)"
+                        poolSummary = "buffer-only(${sessionCandidateBuffer.size} left)",
+                        allowGameClips = allowGameClips
                     )
-                    return@launch
+                    sessionCandidateBuffer.removeAll {
+                        it.song.videoId in outcome.appendedIds || it.song.videoId in outcome.rejectedIds
+                    }
+                    if (outcome.appendedCount >= MIN_HEALTHY_BATCH) {
+                        return@launch
+                    }
                 }
             }
 
             val incomingCandidates = mutableListOf<RadioCandidate>()
 
             if (!sessionInitialSeedFetched) {
-                val (nextResult, relatedCtx, albumArtistSongs) = withContext(Dispatchers.IO) {
-                    val useAlbumRadioParams = session.mode == QueueMode.ALBUM && !session.albumPlaylistId.isNullOrBlank()
-                    val next = runCatching {
-                        container.innerTube.getNextQueueAndLyricsId(
-                            videoId = seedSong.videoId,
-                            includeRadio = true,
-                            playlistIdOverride = if (useAlbumRadioParams) session.albumPlaylistId else null,
-                            paramsOverride = if (useAlbumRadioParams) ALBUM_RADIO_PARAMS else null
+                val preferAtvSeed = container.preferOfficialAudio.value || container.avoidMusicVideos.value
+                val radioSeedVideoId = withContext(Dispatchers.IO) {
+                    val existing = sessionRadioSeedVideoId
+                    if (!existing.isNullOrBlank()) {
+                        existing
+                    } else if (preferAtvSeed &&
+                        seedSong.musicVideoType != MusicVideoType.ATV &&
+                        (seedSong.musicVideoType == MusicVideoType.OMV ||
+                            seedSong.musicVideoType == MusicVideoType.UGC ||
+                            !seedSong.counterpartVideoId.isNullOrBlank())
+                    ) {
+                        runCatching { container.officialAudioResolver.resolveOfficialAudio(seedSong).videoId }
+                            .getOrNull()
+                            ?.takeIf { it.isNotBlank() }
+                            ?: seedSong.videoId
+                    } else {
+                        seedSong.videoId
+                    }
+                }
+                sessionRadioSeedVideoId = radioSeedVideoId
+
+                val fetched = withContext(Dispatchers.IO) {
+                    coroutineScope {
+                        val useAlbumRadioParams = session.mode == QueueMode.ALBUM && !session.albumPlaylistId.isNullOrBlank()
+                        val remotePlaylistId = session.sourcePlaylistId
+                            ?.takeIf { session.mode == QueueMode.PLAYLIST && it.isNotBlank() && it != "LM" && !it.startsWith("FE") }
+                        val nextDeferred = async {
+                            val primary = runCatching {
+                                when {
+                                    useAlbumRadioParams -> container.innerTube.getNextQueueAndLyricsId(
+                                        videoId = radioSeedVideoId,
+                                        includeRadio = true,
+                                        playlistIdOverride = session.albumPlaylistId,
+                                        paramsOverride = ALBUM_RADIO_PARAMS
+                                    )
+                                    remotePlaylistId != null -> {
+                                        val automixId = if (remotePlaylistId.startsWith("RD")) {
+                                            remotePlaylistId
+                                        } else {
+                                            "RDAMPL$remotePlaylistId"
+                                        }
+                                        container.innerTube.getNextQueueAndLyricsId(
+                                            videoId = radioSeedVideoId,
+                                            includeRadio = true,
+                                            playlistIdOverride = automixId
+                                        )
+                                    }
+                                    else -> container.innerTube.getNextQueueAndLyricsId(
+                                        videoId = radioSeedVideoId,
+                                        includeRadio = true
+                                    )
+                                }
+                            }.getOrNull()
+                            // Fallback to pure RDAMVM song radio if album/playlist automix returned too few tracks
+                            if (primary != null && primary.songs.size >= MIN_HEALTHY_BATCH) {
+                                primary
+                            } else if (useAlbumRadioParams || remotePlaylistId != null) {
+                                runCatching {
+                                    container.innerTube.getNextQueueAndLyricsId(
+                                        videoId = radioSeedVideoId,
+                                        includeRadio = true
+                                    )
+                                }.getOrNull() ?: primary
+                            } else {
+                                primary
+                            }
+                        }
+                        val originDeferred = if (remotePlaylistId == null && playlistOriginSeed != null) {
+                            async {
+                                runCatching {
+                                    container.innerTube.getNextQueueAndLyricsId(
+                                        videoId = playlistOriginSeed.videoId,
+                                        includeRadio = true
+                                    )
+                                }.getOrNull()
+                            }
+                        } else {
+                            null
+                        }
+                        val artistDeferred = session.sourceArtistName
+                            ?.takeIf { session.mode == QueueMode.ALBUM && it.isNotBlank() }
+                            ?.let { artistName ->
+                                async {
+                                    runCatching {
+                                        container.innerTube.getArtistPage(
+                                            browseId = session.sourceArtistBrowseId,
+                                            artistName = artistName
+                                        ).topSongs
+                                    }.getOrDefault(emptyList())
+                                }
+                            }
+
+                        val next = nextDeferred.await()
+                        val originNext = originDeferred?.await()
+                        val browseId = next?.relatedBrowseId?.takeIf { it.isNotBlank() }
+                            ?: originNext?.relatedBrowseId?.takeIf { it.isNotBlank() }
+                        val related = if (!sessionRelatedFetched && !browseId.isNullOrBlank()) {
+                            runCatching {
+                                container.innerTube.getRelatedContext(browseId)
+                            }.getOrNull()
+                        } else {
+                            null
+                        }
+                        val artistSongs = artistDeferred?.await().orEmpty()
+                        SeedFetchResult(
+                            nextResult = next,
+                            originNextResult = originNext,
+                            relatedContext = related,
+                            albumArtistSongs = artistSongs
                         )
-                    }.getOrNull()
-
-                    val related = if (!sessionRelatedFetched && !next?.relatedBrowseId.isNullOrBlank()) {
-                        runCatching {
-                            container.innerTube.getRelatedContext(next!!.relatedBrowseId!!)
-                        }.getOrNull()
-                    } else {
-                        null
                     }
-
-                    val artistSongs = if (session.mode == QueueMode.ALBUM && !session.sourceArtistName.isNullOrBlank()) {
-                        runCatching {
-                            container.innerTube.getArtistPage(
-                                browseId = session.sourceArtistBrowseId,
-                                artistName = session.sourceArtistName
-                            ).topSongs
-                        }.getOrDefault(emptyList())
-                    } else {
-                        emptyList()
-                    }
-
-                    Triple(next, related, artistSongs)
                 }
 
                 if (capturedSessionId != activeSessionId || container.queueSession.value.sessionId != capturedSessionId) {
                     return@launch
                 }
 
-                if (nextResult != null) {
+                val nextResult = fetched.nextResult
+                val originNextResult = fetched.originNextResult
+                val relatedCtx = fetched.relatedContext
+                val albumArtistSongs = fetched.albumArtistSongs
+
+                if (nextResult != null || originNextResult != null) {
                     sessionInitialSeedFetched = true
                     sessionReanchoredVideoIds.add(seedSong.videoId)
+                    sessionReanchoredVideoIds.add(radioSeedVideoId)
+                    playlistOriginSeed?.videoId?.let(sessionReanchoredVideoIds::add)
                     if (currentSong.videoId == seedSong.videoId) {
-                        nextResult.lyricsBrowseId?.let { browseId ->
+                        nextResult?.lyricsBrowseId?.let { browseId ->
                             container.rememberLyricsBrowseId(currentSong.videoId, browseId)
                         }
                     }
-                    sessionContinuationToken = nextResult.continuationToken?.takeIf { it.isNotBlank() }
-                    nextResult.automixPlaylistId?.takeIf { it.isNotBlank() }?.let {
-                        sessionAutomixPlaylistId = it
-                    }
+                    sessionContinuationToken = nextResult?.continuationToken?.takeIf { it.isNotBlank() }
+                        ?: originNextResult?.continuationToken?.takeIf { it.isNotBlank() }
+                    (nextResult?.automixPlaylistId ?: originNextResult?.automixPlaylistId)
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { sessionAutomixPlaylistId = it }
                     if (relatedCtx != null) {
                         sessionRelatedContext = relatedCtx
                         sessionRelatedFetched = true
                     }
-                    nextResult.songs.forEachIndexed { idx, s ->
+                    // Preserve YouTube Music's exact RDAMVM / RDAMPL Up Next rank order as the primary stream
+                    val primarySongs = nextResult?.songs.orEmpty()
+                    primarySongs.forEachIndexed { idx, s ->
                         incomingCandidates.add(
                             RadioCandidate(
                                 song = s,
@@ -1123,6 +1685,17 @@ class PlaybackService : MediaSessionService() {
                                 sourceRank = idx
                             )
                         )
+                    }
+                    if (originNextResult != null && primarySongs.size < RADIO_BATCH_SIZE) {
+                        originNextResult.songs.forEachIndexed { idx, s ->
+                            incomingCandidates.add(
+                                RadioCandidate(
+                                    song = s,
+                                    source = CandidateSource.REANCHORED_RADIO,
+                                    sourceRank = idx
+                                )
+                            )
+                        }
                     }
                     albumArtistSongs.forEachIndexed { idx, s ->
                         incomingCandidates.add(
@@ -1133,37 +1706,56 @@ class PlaybackService : MediaSessionService() {
                             )
                         )
                     }
-                    relatedCtx?.songs?.forEachIndexed { idx, s ->
-                        incomingCandidates.add(
-                            RadioCandidate(
-                                song = s,
-                                source = CandidateSource.RELATED_TAB_SONG,
-                                sourceRank = idx
+                    if (primarySongs.size < RADIO_BATCH_SIZE) {
+                        relatedCtx?.songs?.forEachIndexed { idx, s ->
+                            incomingCandidates.add(
+                                RadioCandidate(
+                                    song = s,
+                                    source = CandidateSource.RELATED_TAB_SONG,
+                                    sourceRank = idx
+                                )
                             )
-                        )
+                        }
                     }
                 }
             } else {
+                val radioSeedId = sessionRadioSeedVideoId?.takeIf { it.isNotBlank() } ?: seedSong.videoId
                 val contToken = sessionContinuationToken?.takeIf { it.isNotBlank() }
-                if (contToken != null && sessionFetchedKeys.add("cont:$contToken")) {
-                    val nextResult = withContext(Dispatchers.IO) {
-                        runCatching {
-                            container.innerTube.getNextQueueAndLyricsId(
-                                videoId = seedSong.videoId,
-                                includeRadio = true,
-                                playlistIdOverride = sessionAutomixPlaylistId,
-                                continuationToken = contToken
-                            )
-                        }.getOrNull()
+                val automixId = sessionAutomixPlaylistId?.takeIf { it.isNotBlank() }
+                val nextResult = when {
+                    contToken != null && sessionFetchedKeys.add("cont:$contToken") -> {
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                container.innerTube.getNextQueueAndLyricsId(
+                                    videoId = radioSeedId,
+                                    includeRadio = true,
+                                    continuationToken = contToken
+                                )
+                            }.getOrNull()
+                        }
                     }
-
-                    if (capturedSessionId != activeSessionId || container.queueSession.value.sessionId != capturedSessionId) {
-                        return@launch
+                    automixId != null && sessionFetchedKeys.add("automix:$automixId") -> {
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                container.innerTube.getNextQueueAndLyricsId(
+                                    videoId = radioSeedId,
+                                    includeRadio = true,
+                                    playlistIdOverride = automixId
+                                )
+                            }.getOrNull()
+                        }
                     }
+                    else -> null
+                }
 
-                    // Always refresh token (clears exhausted tokens so we do not stall)
-                    sessionContinuationToken = nextResult?.continuationToken?.takeIf { it.isNotBlank() }
-                    nextResult?.songs?.forEachIndexed { idx, s ->
+                if (capturedSessionId != activeSessionId || container.queueSession.value.sessionId != capturedSessionId) {
+                    return@launch
+                }
+
+                if (nextResult != null) {
+                    sessionContinuationToken = nextResult.continuationToken?.takeIf { it.isNotBlank() }
+                    nextResult.automixPlaylistId?.takeIf { it.isNotBlank() }?.let { sessionAutomixPlaylistId = it }
+                    nextResult.songs.forEachIndexed { idx, s ->
                         incomingCandidates.add(
                             RadioCandidate(
                                 song = s,
@@ -1172,12 +1764,15 @@ class PlaybackService : MediaSessionService() {
                             )
                         )
                     }
+                } else if (contToken != null) {
+                    sessionContinuationToken = null
                 }
             }
 
             val currentQueue = readPlayerQueue(player)
             val currentExcludedIds = currentQueue.mapTo(HashSet()) { it.videoId }.apply {
                 add(seedSong.videoId)
+                playlistOriginSeed?.videoId?.let(::add)
             }
             val currentLastTrack = currentQueue.lastOrNull() ?: currentSong
             val seedProfile = RadioQueueEngine.extractProfile(seedSong, sessionRelatedContext)
@@ -1188,15 +1783,16 @@ class PlaybackService : MediaSessionService() {
                 excludedVideoIds = currentExcludedIds
             )
 
-            var chosenSongs = RadioQueueEngine.selectNextBatchFromCandidates(
+            var chosenSongs = selectRadioBatch(
                 seedSong = seedSong,
                 lastTrack = currentLastTrack,
                 candidates = combinedPool,
                 relatedContext = sessionRelatedContext,
                 existingQueue = currentQueue,
                 recentHistoryIds = recentHistoryIds,
-                maxCount = RADIO_BATCH_SIZE,
-                preferredArtistName = session.sourceArtistName
+                preferredArtistName = session.sourceArtistName,
+                avoidMusicVideos = container.avoidMusicVideos.value,
+                allowGameClips = allowGameClips
             )
 
             // Seed-Anchored Expansion if continuation drifted or initial pool had too few genre-clean tracks
@@ -1248,21 +1844,23 @@ class PlaybackService : MediaSessionService() {
                         val refreshedQueue = readPlayerQueue(player)
                         val refreshedExcluded = refreshedQueue.mapTo(HashSet()) { it.videoId }.apply {
                             add(seedSong.videoId)
+                            playlistOriginSeed?.videoId?.let(::add)
                         }
                         combinedPool = mergeRadioCandidates(
                             existingBuffer = sessionCandidateBuffer,
                             incoming = incomingCandidates,
                             excludedVideoIds = refreshedExcluded
                         )
-                        chosenSongs = RadioQueueEngine.selectNextBatchFromCandidates(
+                        chosenSongs = selectRadioBatch(
                             seedSong = seedSong,
                             lastTrack = refreshedQueue.lastOrNull() ?: currentSong,
                             candidates = combinedPool,
                             relatedContext = sessionRelatedContext,
                             existingQueue = refreshedQueue,
                             recentHistoryIds = recentHistoryIds,
-                            maxCount = RADIO_BATCH_SIZE,
-                            preferredArtistName = session.sourceArtistName
+                            preferredArtistName = session.sourceArtistName,
+                            avoidMusicVideos = container.avoidMusicVideos.value,
+                            allowGameClips = allowGameClips
                         )
                     }
                 }
@@ -1272,11 +1870,31 @@ class PlaybackService : MediaSessionService() {
                 return@launch
             }
 
+            val sourceSummary = combinedPool.groupingBy { it.source }.eachCount()
+            val appendOutcome = if (chosenSongs.isNotEmpty()) {
+                appendRadioSongs(
+                    player = player,
+                    container = container,
+                    songs = chosenSongs,
+                    sessionId = capturedSessionId,
+                    seedSong = seedSong,
+                    poolSummary = "sources=$sourceSummary buckets=${seedProfile.buckets} scene=${seedProfile.scene}",
+                    allowGameClips = allowGameClips
+                )
+            } else {
+                Log.i(
+                    TAG,
+                    "Auto-Radio session=$capturedSessionId found 0 clean tracks (sources=$sourceSummary buckets=${seedProfile.buckets})"
+                )
+                AutoRadioAppendResult(0, emptySet(), emptySet())
+            }
+
             // Retain clean unused candidates in buffer for next turn before hitting continuation again
-            val chosenIds = chosenSongs.mapTo(HashSet()) { it.videoId }
             val latestExcluded = readPlayerQueue(player).mapTo(HashSet()) { it.videoId }.apply {
                 add(seedSong.videoId)
-                addAll(chosenIds)
+                playlistOriginSeed?.videoId?.let(::add)
+                addAll(appendOutcome.appendedIds)
+                addAll(appendOutcome.rejectedIds)
             }
             sessionCandidateBuffer.clear()
             for (cand in combinedPool) {
@@ -1287,23 +1905,6 @@ class PlaybackService : MediaSessionService() {
                     if (sessionCandidateBuffer.size >= MAX_CANDIDATE_BUFFER) break
                 }
             }
-
-            val sourceSummary = combinedPool.groupingBy { it.source }.eachCount()
-            if (chosenSongs.isNotEmpty()) {
-                appendRadioSongs(
-                    player = player,
-                    container = container,
-                    songs = chosenSongs,
-                    sessionId = capturedSessionId,
-                    seedSong = seedSong,
-                    poolSummary = "sources=$sourceSummary buckets=${seedProfile.buckets} scene=${seedProfile.scene} buffer=${sessionCandidateBuffer.size}"
-                )
-            } else {
-                Log.i(
-                    TAG,
-                    "Auto-Radio session=$capturedSessionId found 0 clean tracks (sources=$sourceSummary buckets=${seedProfile.buckets})"
-                )
-            }
         }
     }
 
@@ -1313,32 +1914,73 @@ class PlaybackService : MediaSessionService() {
         songs: List<Song>,
         sessionId: Long,
         seedSong: Song,
-        poolSummary: String
-    ) {
-        val preferOfficial = container.preferOfficialAudio.value
+        poolSummary: String,
+        targetCount: Int = RADIO_BATCH_SIZE,
+        allowGameClips: Boolean = VideoContentClassifier.isGameOrAnimeClip(seedSong)
+    ): AutoRadioAppendResult {
+        val preferOfficial = container.preferOfficialAudio.value || container.avoidMusicVideos.value
+        val avoidMv = container.avoidMusicVideos.value
         val existingIds = readPlayerQueue(player).mapTo(HashSet()) { it.videoId }
+        val rejectedIds = HashSet<String>()
         val resolvedSongs = withContext(Dispatchers.IO) {
-            songs.mapNotNull { candidate ->
-                val resolved = if (preferOfficial) {
-                    container.officialAudioResolver.resolveOfficialAudio(candidate)
-                } else {
-                    candidate
+            val candidatesToProcess = songs.take(targetCount + 6)
+            val semaphore = Semaphore(4)
+            val resolvedList = coroutineScope {
+                candidatesToProcess.mapIndexed { idx, candidate ->
+                    async {
+                        val resolved = if (preferOfficial) {
+                            semaphore.withPermit {
+                                container.officialAudioResolver.resolveOfficialAudio(candidate)
+                            }
+                        } else {
+                            candidate
+                        }
+                        idx to (candidate to resolved)
+                    }
+                }.awaitAll().sortedBy { it.first }
+            }
+
+            val strictSongs = ArrayList<Song>(targetCount)
+            val fallbackSongs = ArrayList<Song>(targetCount)
+            for ((_, pair) in resolvedList) {
+                if (strictSongs.size >= targetCount) break
+                val (candidate, resolved) = pair
+                if (resolved.videoId.isBlank() || !existingIds.add(resolved.videoId)) {
+                    if (candidate.videoId.isNotBlank()) rejectedIds.add(candidate.videoId)
+                    continue
                 }
-                if (resolved.videoId.isBlank() ||
-                    resolved.videoId in existingIds ||
-                    VideoContentClassifier.isGameOrAnimeClip(resolved)
-                ) {
-                    null
+                val isClip = VideoContentClassifier.isGameOrAnimeClip(resolved)
+                val isVideo = VideoContentClassifier.isMusicVideoOrYoutubeVideo(resolved)
+                if ((allowGameClips || !isClip) && (!avoidMv || !isVideo)) {
+                    strictSongs.add(resolved)
+                } else if (fallbackSongs.size < targetCount && resolved.musicVideoType != MusicVideoType.OMV) {
+                    fallbackSongs.add(resolved)
                 } else {
-                    existingIds.add(resolved.videoId)
-                    resolved
+                    if (candidate.videoId.isNotBlank()) rejectedIds.add(candidate.videoId)
+                    rejectedIds.add(resolved.videoId)
                 }
             }
+            if (strictSongs.size >= MIN_HEALTHY_BATCH) {
+                strictSongs
+            } else {
+                (strictSongs + fallbackSongs).take(targetCount)
+            }
         }
-        if (sessionId != activeSessionId || container.queueSession.value.sessionId != sessionId) return
-        if (resolvedSongs.isEmpty()) return
+        val activeSession = container.queueSession.value
+        if (sessionId != activeSessionId || activeSession.sessionId != sessionId) {
+            return AutoRadioAppendResult(0, emptySet(), rejectedIds)
+        }
+        if ((!container.autoplayEnabled.value && !activeSession.forceRadio) || activeSession.hasPendingExternalTracks) {
+            return AutoRadioAppendResult(0, emptySet(), rejectedIds)
+        }
+        if (resolvedSongs.isEmpty()) {
+            return AutoRadioAppendResult(0, emptySet(), rejectedIds)
+        }
 
-        val toAdd = resolvedSongs.map { song ->
+        // Keep YouTube Music's curated radio flow order (including "Mulai Radio")
+        val orderedSongs = resolvedSongs
+
+        val toAdd = orderedSongs.map { song ->
             MediaItemMapper.toMediaItem(
                 song.copy(
                     isAutoRadio = true,
@@ -1347,8 +1989,17 @@ class PlaybackService : MediaSessionService() {
                 )
             )
         }
+        val shuffleEnabled = player.shuffleModeEnabled
+        val oldOrder = if (shuffleEnabled) readShuffleTraversalOrder(player) else emptyList()
+        val startIdx = player.mediaItemCount
         player.addMediaItems(toAdd)
-        for (song in resolvedSongs) {
+        if (shuffleEnabled && oldOrder.isNotEmpty()) {
+            val appended = oldOrder + (startIdx until (startIdx + toAdd.size))
+            player.setShuffleOrder(
+                ShuffleOrder.DefaultShuffleOrder(appended.toIntArray(), System.currentTimeMillis())
+            )
+        }
+        for (song in orderedSongs) {
             if (song.videoId.isNotBlank() && sessionVerifiedAnchorSongs.none { it.videoId == song.videoId }) {
                 sessionVerifiedAnchorSongs.addLast(song)
                 while (sessionVerifiedAnchorSongs.size > MAX_VERIFIED_ANCHORS) {
@@ -1359,8 +2010,10 @@ class PlaybackService : MediaSessionService() {
         preloadUpcoming(player)
         Log.i(
             TAG,
-            "Auto-Radio session=$sessionId appended ${toAdd.size} tracks for seed=${seedSong.videoId} mode=${container.queueSession.value.mode} ($poolSummary)"
+            "Auto-Radio session=$sessionId appended ${toAdd.size} tracks for seed=${seedSong.videoId} mode=${container.queueSession.value.mode} ($poolSummary buffer=${sessionCandidateBuffer.size})"
         )
+        val appendedIds = orderedSongs.mapTo(HashSet()) { it.videoId }
+        return AutoRadioAppendResult(toAdd.size, appendedIds, rejectedIds)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
@@ -1379,6 +2032,7 @@ class PlaybackService : MediaSessionService() {
         appContainer.playbackQueueBridge = null
         radioJob?.cancel()
         recoveryJob?.cancel()
+        failedFallbackVideoIdsByEntry.clear()
         networkCallback?.let { cb ->
             runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
         }
@@ -1389,6 +2043,12 @@ class PlaybackService : MediaSessionService() {
         exoPlayer?.let { player ->
             val container = (application as ZukaTuneApp).container
             flushRecapEventIfEligible(container, detachedOnDestroy = true)
+            finalizeCacheTrack(
+                container = container,
+                reachedNaturalEnd = false,
+                nextActiveVideoId = null,
+                detached = true
+            )
             container.playbackHistoryReporter.onTrackEnded(player.currentPosition.coerceAtLeast(0L))
         }
         serviceScope.cancel()
@@ -1406,9 +2066,10 @@ class PlaybackService : MediaSessionService() {
         const val ACTION_DISABLE_NOTIFICATION_LYRICS = "com.zukatune.app.action.DISABLE_NOTIFICATION_LYRICS"
         private const val ALBUM_RADIO_PARAMS = "wAEB"
         private val TRANSIENT_RECOVERY_DELAYS_MS = longArrayOf(1_000L, 2_500L)
-        private const val RADIO_BATCH_SIZE = 8
+        private const val RADIO_BATCH_SIZE = 15
+        private const val REFILL_THRESHOLD = 5
         private const val MIN_HEALTHY_BATCH = 4
-        private const val MAX_CANDIDATE_BUFFER = 60
+        private const val MAX_CANDIDATE_BUFFER = 80
         private const val MAX_VERIFIED_ANCHORS = 15
         private const val MIN_RECAP_PLAY_MS = 10_000L
     }

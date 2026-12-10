@@ -3,8 +3,11 @@ package com.zukatune.app.data.innertube
 import com.zukatune.app.data.network.NetworkClient
 import com.zukatune.app.model.ArtistMediaFilter
 import com.zukatune.app.model.ContentCategory
+import com.zukatune.app.model.HomeShelfItem
+import com.zukatune.app.model.HomeShelfLayout
 import com.zukatune.app.model.MusicVideoType
 import com.zukatune.app.model.ReleaseType
+import com.zukatune.app.model.SearchSuggestionEntity
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -1892,5 +1895,643 @@ class InnerTubeParsersTest {
         assertEquals(1, albums.size)
         assertEquals("MPREb_dawn", albums[0].browseId)
         assertEquals("Dawn FM", albums[0].title)
+    }
+
+    @Test
+    fun `parseHomeFeed populates ordered shelves with layouts and extracts sectionListContinuation token`() {
+        val homeWithCont = """
+            {
+              "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "sectionListRenderer": {
+                          "continuations": [{
+                            "nextContinuationData": { "continuation": "HOME_CONT_TOKEN_1" }
+                          }],
+                          "contents": [
+                            {
+                              "musicCarouselShelfRenderer": {
+                                "header": {
+                                  "musicCarouselShelfBasicHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "Song mixes" }] }
+                                  }
+                                },
+                                "contents": [{
+                                  "musicResponsiveListItemRenderer": {
+                                    "playlistItemData": { "videoId": "mix_1" },
+                                    "flexColumns": [
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Oh Behave" }] } } },
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "NO CIGAR" }] } } }
+                                    ]
+                                  }
+                                }]
+                              }
+                            },
+                            {
+                              "musicCarouselShelfRenderer": {
+                                "header": {
+                                  "musicCarouselShelfBasicHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "Mixed for you" }] }
+                                  }
+                                },
+                                "contents": [
+                                  {
+                                    "musicTwoRowItemRenderer": {
+                                      "title": { "runs": [{ "text": "My Mix 04" }] },
+                                      "subtitle": { "runs": [{ "text": "Duduzinho" }] },
+                                      "navigationEndpoint": {
+                                        "browseEndpoint": { "browseId": "VLPL_mix04" }
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "musicTwoRowItemRenderer": {
+                                      "title": { "runs": [{ "text": "My Supermix" }] },
+                                      "subtitle": { "runs": [{ "text": "TOGENASHI TOGEARI" }] },
+                                      "navigationEndpoint": {
+                                        "browseEndpoint": { "browseId": "VLPL_supermix" }
+                                      }
+                                    }
+                                  }
+                                ]
+                              }
+                            },
+                            {
+                              "musicCarouselShelfRenderer": {
+                                "header": {
+                                  "musicCarouselShelfBasicHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "New releases" }] },
+                                    "moreContentButton": { "buttonRenderer": {} }
+                                  }
+                                },
+                                "contents": [{
+                                  "musicTwoRowItemRenderer": {
+                                    "title": { "runs": [{ "text": "Reflection Implies a Contradiction" }] },
+                                    "subtitle": { "runs": [{ "text": "Single" }, { "text": " • " }, { "text": "millsage" }] },
+                                    "navigationEndpoint": {
+                                      "browseEndpoint": {
+                                        "browseId": "MPREb_millsage",
+                                        "browseEndpointContextSupportedConfigs": {
+                                          "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }]
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val feed1 = InnerTubeParsers.parseHomeFeed(
+            NetworkClient.json.parseToJsonElement(homeWithCont).jsonObject
+        )
+        assertEquals("HOME_CONT_TOKEN_1", feed1.continuationToken)
+        assertEquals(3, feed1.shelves.size)
+        assertEquals(HomeShelfLayout.SONG_COLUMNS, feed1.shelves[0].layout)
+        assertEquals("Song mixes", feed1.shelves[0].title)
+        assertTrue(feed1.shelves[0].items.first() is HomeShelfItem.SongItem)
+        assertEquals(HomeShelfLayout.COMMUNITY_CARDS, feed1.shelves[1].layout)
+        assertEquals(HomeShelfLayout.CAROUSEL_CARDS, feed1.shelves[2].layout)
+
+        val contJson = """
+            {
+              "continuationContents": {
+                "sectionListContinuation": {
+                  "continuations": [{
+                    "nextContinuationData": { "continuation": "HOME_CONT_TOKEN_2" }
+                  }],
+                  "contents": [{
+                    "musicCarouselShelfRenderer": {
+                      "header": {
+                        "musicCarouselShelfBasicHeaderRenderer": {
+                          "title": { "runs": [{ "text": "Covers and remixes" }] }
+                        }
+                      },
+                      "contents": [{
+                        "musicResponsiveListItemRenderer": {
+                          "playlistItemData": { "videoId": "cov_1" },
+                          "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "unravel (Cover)" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "millsage" }] } } }
+                          ]
+                        }
+                      }]
+                    }
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val feed2 = InnerTubeParsers.parseHomeFeed(
+            NetworkClient.json.parseToJsonElement(contJson).jsonObject
+        )
+        assertEquals("HOME_CONT_TOKEN_2", feed2.continuationToken)
+        assertEquals(1, feed2.shelves.size)
+        assertEquals("Covers and remixes", feed2.shelves[0].title)
+        assertEquals(listOf("cov_1"), feed2.quickPicks.map { it.videoId })
+        assertEquals(
+            listOf("cov_1"),
+            feed2.shelves[0].items.filterIsInstance<HomeShelfItem.SongItem>().map { it.song.videoId }
+        )
+    }
+
+    @Test
+    fun `parsePlaylistPage extracts continuationItemRenderer and appendContinuationItemsAction`() {
+        val page1Json = """
+            {
+              "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                  "secondaryContents": {
+                    "sectionListRenderer": {
+                      "contents": [{
+                        "musicPlaylistShelfRenderer": {
+                          "contents": [
+                            {
+                              "musicResponsiveListItemRenderer": {
+                                "playlistItemData": { "videoId": "pl_song_1" },
+                                "flexColumns": [
+                                  { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Strong" }] } } },
+                                  { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "One Direction" }] } } }
+                                ]
+                              }
+                            },
+                            {
+                              "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                  "continuationCommand": { "token": "PL_CONT_PAGE_2" }
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }]
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val (songs1, token1) = InnerTubeParsers.parsePlaylistPage(
+            NetworkClient.json.parseToJsonElement(page1Json).jsonObject
+        )
+        assertEquals(listOf("pl_song_1"), songs1.map { it.videoId })
+        assertEquals("PL_CONT_PAGE_2", token1)
+
+        val page2Json = """
+            {
+              "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": {
+                  "continuationItems": [
+                    {
+                      "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "pl_song_21" },
+                        "flexColumns": [
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Somebody To You" }] } } },
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "The Vamps" }] } } }
+                        ]
+                      }
+                    },
+                    {
+                      "continuationItemRenderer": {
+                        "continuationEndpoint": {
+                          "continuationCommand": { "token": "PL_CONT_PAGE_3" }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }]
+            }
+        """.trimIndent()
+
+        val (songs2, token2) = InnerTubeParsers.parsePlaylistPage(
+            NetworkClient.json.parseToJsonElement(page2Json).jsonObject
+        )
+        assertEquals(listOf("pl_song_21"), songs2.map { it.videoId })
+        assertEquals("PL_CONT_PAGE_3", token2)
+    }
+
+    @Test
+    fun `parses mobile WEB_REMIX itemSectionRenderer search items and Indonesian dot durations and stats`() {
+        val mobileSearchJson = """
+            {
+              "contents": {
+                "tabbedSearchResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "sectionListRenderer": {
+                          "contents": [
+                            {
+                              "musicCardShelfRenderer": {
+                                "title": { "runs": [{ "text": "Nina" }] },
+                                "subtitle": {
+                                  "runs": [
+                                    { "text": "Video" },
+                                    { "text": " • " },
+                                    { "text": ".Feast" },
+                                    { "text": " • " },
+                                    { "text": "17 jt x ditonton" },
+                                    { "text": " • " },
+                                    { "text": "6.50" }
+                                  ]
+                                },
+                                "buttons": [{
+                                  "buttonRenderer": {
+                                    "command": {
+                                      "watchEndpoint": {
+                                        "videoId": "CtRIsakAgjQ",
+                                        "watchEndpointMusicSupportedConfigs": {
+                                          "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_OMV" }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }]
+                              }
+                            },
+                            {
+                              "itemSectionRenderer": {
+                                "contents": [{
+                                  "musicResponsiveListItemRenderer": {
+                                    "playlistItemData": { "videoId": "n2KBmgnXS_M" },
+                                    "navigationEndpoint": {
+                                      "watchEndpoint": {
+                                        "videoId": "n2KBmgnXS_M",
+                                        "watchEndpointMusicSupportedConfigs": {
+                                          "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_ATV" }
+                                        }
+                                      }
+                                    },
+                                    "flexColumns": [
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Nina" }] } } },
+                                      {
+                                        "musicResponsiveListItemFlexColumnRenderer": {
+                                          "text": {
+                                            "runs": [
+                                              { "text": "Lagu" },
+                                              { "text": " • " },
+                                              { "text": ".Feast" },
+                                              { "text": " • " },
+                                              { "text": "4.38" }
+                                            ]
+                                          }
+                                        }
+                                      },
+                                      {
+                                        "musicResponsiveListItemFlexColumnRenderer": {
+                                          "text": { "runs": [{ "text": "299 jt pemutaran" }] }
+                                        }
+                                      }
+                                    ]
+                                  }
+                                }]
+                              }
+                            },
+                            {
+                              "itemSectionRenderer": {
+                                "contents": [{
+                                  "musicResponsiveListItemRenderer": {
+                                    "navigationEndpoint": {
+                                      "browseEndpoint": {
+                                        "browseId": "UCOaaWFF_QZrzbh-IO85UzNA",
+                                        "browseEndpointContextSupportedConfigs": {
+                                          "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                                        }
+                                      }
+                                    },
+                                    "flexColumns": [
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": ".Feast" }] } } },
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artis • 7,27 jt audiens bulanan" }] } } }
+                                    ]
+                                  }
+                                }]
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val root = NetworkClient.json.parseToJsonElement(mobileSearchJson).jsonObject
+        val unified = InnerTubeParsers.parseUnifiedSearch(root)
+        assertEquals(2, unified.songs.size)
+        val atvSong = unified.songs.first { it.videoId == "n2KBmgnXS_M" }
+        assertEquals("Nina", atvSong.title)
+        assertEquals(".Feast", atvSong.artist)
+        assertEquals("", atvSong.album)
+        assertEquals(278, atvSong.durationSeconds)
+        assertEquals(MusicVideoType.ATV, atvSong.musicVideoType)
+
+        val mvSong = unified.songs.first { it.videoId == "CtRIsakAgjQ" }
+        assertEquals(410, mvSong.durationSeconds)
+        assertEquals("", mvSong.album)
+        assertEquals(MusicVideoType.OMV, mvSong.musicVideoType)
+
+        assertEquals(1, unified.artists.size)
+        assertEquals("UCOaaWFF_QZrzbh-IO85UzNA", unified.artists[0].browseId)
+        assertEquals(".Feast", unified.artists[0].name)
+
+        // parseSearchSongs also extracts itemSectionRenderer + musicCardShelfRenderer songs
+        val songsOnly = InnerTubeParsers.parseSearchSongs(root)
+        assertEquals(listOf("CtRIsakAgjQ", "n2KBmgnXS_M"), songsOnly.map { it.videoId })
+    }
+
+    @Test
+    fun `parsePopularityCount handles Indonesian rb jt M miliar and English K M B formats`() {
+        assertEquals(3_700_000_000L, InnerTubeParsers.parsePopularityCount("Lagu • Lady Gaga & Bruno Mars • 3,7\u00A0M pemutaran"))
+        assertEquals(299_000_000L, InnerTubeParsers.parsePopularityCount("Lagu • .Feast • 299\u00A0jt pemutaran"))
+        assertEquals(15_700_000L, InnerTubeParsers.parsePopularityCount("15,7\u00A0jt audiens bulanan"))
+        assertEquals(606_000L, InnerTubeParsers.parsePopularityCount("Lagu • Artist • 606\u00A0rb pemutaran"))
+        assertEquals(1_250_000_000L, InnerTubeParsers.parsePopularityCount("Song • Artist • 1.25B plays"))
+        assertEquals(48_500_000L, InnerTubeParsers.parsePopularityCount("48.5M monthly audience"))
+        assertEquals(820_000L, InnerTubeParsers.parsePopularityCount("820K views"))
+        assertEquals(0L, InnerTubeParsers.parsePopularityCount("Album • Bernadya • 2024"))
+    }
+
+    @Test
+    fun `parseSearchSuggestions parses queries, history, artists, songs, albums, skips playlists, and deduplicates songs`() {
+        val suggestionsJson = """
+            {
+              "contents": [
+                {
+                  "searchSuggestionsSectionRenderer": {
+                    "contents": [
+                      {
+                        "historySuggestionRenderer": {
+                          "suggestion": { "runs": [{ "text": "nina feast" }] },
+                          "navigationEndpoint": { "searchEndpoint": { "query": "nina feast" } }
+                        }
+                      },
+                      {
+                        "searchSuggestionRenderer": {
+                          "suggestion": { "runs": [{ "text": "ni", "bold": true }, { "text": "ke ardilla" }] },
+                          "navigationEndpoint": { "searchEndpoint": { "query": "nike ardilla" } }
+                        }
+                      },
+                      {
+                        "searchSuggestionRenderer": {
+                          "suggestion": { "runs": [{ "text": "nina feast" }] },
+                          "navigationEndpoint": { "searchEndpoint": { "query": "nina feast" } }
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "searchSuggestionsSectionRenderer": {
+                    "contents": [
+                      {
+                        "musicResponsiveListItemRenderer": {
+                          "navigationEndpoint": {
+                            "browseEndpoint": {
+                              "browseId": "UCFeCzD2Fqr3jlMcGTt0Jnlg",
+                              "browseEndpointContextSupportedConfigs": {
+                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                              }
+                            }
+                          },
+                          "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "NIKI" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "15,7\u00A0jt audiens bulanan" }] } } }
+                          ]
+                        }
+                      },
+                      {
+                        "musicResponsiveListItemRenderer": {
+                          "playlistItemData": { "videoId": "n2KBmgnXS_M" },
+                          "navigationEndpoint": {
+                            "watchEndpoint": {
+                              "videoId": "n2KBmgnXS_M",
+                              "watchEndpointMusicSupportedConfigs": {
+                                "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_ATV" }
+                              }
+                            }
+                          },
+                          "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Nina" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Lagu" }, { "text": " • " }, { "text": ".Feast" }, { "text": " • " }, { "text": "299\u00A0jt pemutaran" }] } } }
+                          ]
+                        }
+                      },
+                      {
+                        "musicResponsiveListItemRenderer": {
+                          "playlistItemData": { "videoId": "dupNinaId02" },
+                          "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Nina" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Lagu" }, { "text": " • " }, { "text": ".Feast" }, { "text": " • " }, { "text": "12\u00A0jt pemutaran" }] } } }
+                          ]
+                        }
+                      },
+                      {
+                        "musicResponsiveListItemRenderer": {
+                          "navigationEndpoint": {
+                            "browseEndpoint": {
+                              "browseId": "MPREb_hMQ3MJ2xKDq",
+                              "browseEndpointContextSupportedConfigs": {
+                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                              }
+                            }
+                          },
+                          "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Nicole" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Album" }, { "text": " • " }, { "text": "NIKI" }, { "text": " • " }, { "text": "2022" }] } } }
+                          ]
+                        }
+                      },
+                      {
+                        "musicResponsiveListItemRenderer": {
+                          "navigationEndpoint": {
+                            "browseEndpoint": {
+                              "browseId": "VLRDCLAK5uy_playlist_skip",
+                              "browseEndpointContextSupportedConfigs": {
+                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_PLAYLIST" }
+                              }
+                            }
+                          },
+                          "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Nina Playlist" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Playlist • YouTube Music" }] } } }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val result = InnerTubeParsers.parseSearchSuggestions(
+            NetworkClient.json.parseToJsonElement(suggestionsJson).jsonObject,
+            typedInput = "ni"
+        )
+
+        assertEquals(2, result.queries.size)
+        assertEquals("nina feast", result.queries[0].query)
+        assertTrue(result.queries[0].isHistory)
+        assertEquals("nike ardilla", result.queries[1].query)
+        assertTrue(!result.queries[1].isHistory)
+
+        // Playlist skipped and duplicate "Nina" collapsed to 1 ATV hit
+        assertEquals(3, result.entities.size)
+        val track = result.entities.filterIsInstance<SearchSuggestionEntity.Track>().single()
+        assertEquals("n2KBmgnXS_M", track.song.videoId)
+        assertEquals("299 jt pemutaran", track.popularityText)
+        assertEquals(299_000_000L, track.popularityCount)
+        assertEquals(1, result.entities.filterIsInstance<SearchSuggestionEntity.Artist>().size)
+        assertEquals(1, result.entities.filterIsInstance<SearchSuggestionEntity.Album>().size)
+    }
+
+    @Test
+    fun `parseSearchSuggestions prioritizes well-known matching entities over unrelated tag noise`() {
+        val suggestionsJson = """
+            {
+              "contents": [
+                {
+                  "searchSuggestionsSectionRenderer": {
+                    "contents": [
+                      {
+                        "musicResponsiveListItemRenderer": {
+                          "playlistItemData": { "videoId": "noiseTrack1" },
+                          "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Sambel Kemangi" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Lagu" }, { "text": " • " }, { "text": "Hartatik" }, { "text": " • " }, { "text": "1,6\u00A0jt pemutaran" }] } } }
+                          ]
+                        }
+                      },
+                      {
+                        "musicResponsiveListItemRenderer": {
+                          "navigationEndpoint": {
+                            "browseEndpoint": {
+                              "browseId": "UC_TAYLOR",
+                              "browseEndpointContextSupportedConfigs": {
+                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                              }
+                            }
+                          },
+                          "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Taylor Swift" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "449\u00A0jt audiens bulanan" }] } } }
+                          ]
+                        }
+                      },
+                      {
+                        "musicResponsiveListItemRenderer": {
+                          "playlistItemData": { "videoId": "7nVctvQVz0U" },
+                          "navigationEndpoint": {
+                            "watchEndpoint": {
+                              "videoId": "7nVctvQVz0U",
+                              "watchEndpointMusicSupportedConfigs": {
+                                "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_ATV" }
+                              }
+                            }
+                          },
+                          "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "The Fate of Ophelia" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Lagu" }, { "text": " • " }, { "text": "Taylor Swift" }, { "text": " • " }, { "text": "921\u00A0jt pemutaran" }] } } }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val result = InnerTubeParsers.parseSearchSuggestions(
+            NetworkClient.json.parseToJsonElement(suggestionsJson).jsonObject,
+            typedInput = "tay"
+        )
+
+        assertEquals(3, result.entities.size)
+        assertTrue(result.entities[0] is SearchSuggestionEntity.Artist)
+        assertEquals("Taylor Swift", (result.entities[0] as SearchSuggestionEntity.Artist).artist.name)
+        assertTrue(result.entities[1] is SearchSuggestionEntity.Track)
+        assertEquals("The Fate of Ophelia", (result.entities[1] as SearchSuggestionEntity.Track).song.title)
+        assertEquals("Sambel Kemangi", (result.entities[2] as SearchSuggestionEntity.Track).song.title)
+    }
+
+    @Test
+    fun `parseUnifiedSearch filters out MUSIC_PAGE_TYPE_USER_CHANNEL and Profil fan accounts from artists`() {
+        val json = """
+            {
+              "contents": {
+                "tabbedSearchResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "sectionListRenderer": {
+                          "contents": [{
+                            "itemSectionRenderer": {
+                              "contents": [
+                                {
+                                  "musicResponsiveListItemRenderer": {
+                                    "navigationEndpoint": {
+                                      "browseEndpoint": {
+                                        "browseId": "UCOaaWFF_QZrzbh-IO85UzNA",
+                                        "browseEndpointContextSupportedConfigs": {
+                                          "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                                        }
+                                      }
+                                    },
+                                    "flexColumns": [
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": ".Feast" }] } } },
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artis • 7,27\u00A0jt audiens bulanan" }] } } }
+                                    ]
+                                  }
+                                },
+                                {
+                                  "musicResponsiveListItemRenderer": {
+                                    "navigationEndpoint": {
+                                      "browseEndpoint": {
+                                        "browseId": "UCeClVvRs0vSZZ6NGJEgx7aQ",
+                                        "browseEndpointContextSupportedConfigs": {
+                                          "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_USER_CHANNEL" }
+                                        }
+                                      }
+                                    },
+                                    "flexColumns": [
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "aimeliala" }] } } },
+                                      { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Profil • @aimsdiy" }] } } }
+                                    ]
+                                  }
+                                }
+                              ]
+                            }
+                          }]
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val unified = InnerTubeParsers.parseUnifiedSearch(
+            NetworkClient.json.parseToJsonElement(json).jsonObject
+        )
+        assertEquals(1, unified.artists.size)
+        assertEquals(".Feast", unified.artists[0].name)
+        assertEquals("Artis • 7,27 jt audiens bulanan", unified.artists[0].subtitle)
     }
 }

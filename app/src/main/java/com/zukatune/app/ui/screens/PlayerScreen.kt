@@ -1,5 +1,10 @@
 package com.zukatune.app.ui.screens
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -33,18 +38,22 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -67,8 +76,13 @@ import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -79,20 +93,30 @@ import com.zukatune.app.R
 import com.zukatune.app.model.ArtistRef
 import com.zukatune.app.model.AudioQuality
 import com.zukatune.app.model.Song
+import com.zukatune.app.ui.LyricsUiState
 import com.zukatune.app.ui.MainViewModel
 import com.zukatune.app.ui.components.AddToPlaylistDialog
 import com.zukatune.app.ui.components.ArtistPickerSheet
 import com.zukatune.app.ui.components.CoverArt
 import com.zukatune.app.ui.components.QueueRemovalUndoBanner
 import com.zukatune.app.ui.components.SongActionSheet
-import com.zukatune.app.ui.components.SongDownloadAction
+import com.zukatune.app.ui.components.SongInfoDialog
 import com.zukatune.app.ui.components.dispatchArtistNavigation
 import com.zukatune.app.ui.components.formatDurationMs
+import com.zukatune.app.ui.components.formatDurationSec
 import com.zukatune.app.ui.theme.AccentCoral
 import com.zukatune.app.ui.theme.AmoledBlack
+import com.zukatune.app.ui.theme.BlurredArtworkBackdrop
+import com.zukatune.app.ui.theme.DividerSubtle
+import com.zukatune.app.ui.theme.LocalThemeSpec
+import com.zukatune.app.ui.theme.PlayerLayout
 import com.zukatune.app.ui.theme.SurfaceDark
 import com.zukatune.app.ui.theme.SurfaceElevated
 import com.zukatune.app.ui.theme.TextSecondary
+import com.zukatune.app.ui.theme.liquidGlassSurface
+import com.zukatune.app.ui.theme.oledOutlineBorder
+import com.zukatune.app.ui.theme.pressBounce
+import com.zukatune.app.ui.theme.rememberCoverAmbientPalette
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -109,15 +133,31 @@ fun PlayerScreen(
     val cachedIds by viewModel.cachedVideoIds.collectAsStateWithLifecycle()
     val downloadingIds by viewModel.downloadingVideoIds.collectAsStateWithLifecycle()
     val autoplayEnabled by viewModel.autoplayEnabled.collectAsStateWithLifecycle()
+    val playerStyleConfig by viewModel.playerStyleConfig.collectAsStateWithLifecycle()
+    val themeSpec = LocalThemeSpec.current
+    val effectiveDynamicBackdrop = playerStyleConfig.dynamicBackdrop && themeSpec.allowDynamicBackdrop
+    val effectiveCoverScaleAnimation = playerStyleConfig.coverScaleAnimation && themeSpec.allowCoverScaleAnimation
+    val effectivePlayerStyleConfig = playerStyleConfig.copy(
+        dynamicBackdrop = effectiveDynamicBackdrop,
+        coverScaleAnimation = effectiveCoverScaleAnimation
+    )
     val lastRemovedQueueItem by viewModel.lastRemovedQueueItem.collectAsStateWithLifecycle()
+    val lyricsState by viewModel.lyricsState.collectAsStateWithLifecycle()
+    val lyricsEnhancement by viewModel.lyricsEnhancement.collectAsStateWithLifecycle()
+    val lyricsDisplayPrefs by viewModel.lyricsDisplayPrefs.collectAsStateWithLifecycle()
+    val lyricsOffsets by viewModel.lyricsOffsets.collectAsStateWithLifecycle()
 
     var showQualityDialog by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
+    var showPlayerMenuSheet by remember { mutableStateOf(false) }
+    var showSongInfoDialog by remember { mutableStateOf(false) }
     var showPlaylistDialog by remember { mutableStateOf(false) }
+    var showSaveQueueDialog by remember { mutableStateOf(false) }
     var songForPlaylistDialog by remember { mutableStateOf<Song?>(null) }
     var queueActionTarget by remember { mutableStateOf<Pair<Int, Song>?>(null) }
     var showRemoveDownloadDialog by remember { mutableStateOf(false) }
     var artistPickerCandidates by remember { mutableStateOf<List<ArtistRef>?>(null) }
+    val context = LocalContext.current
 
     LaunchedEffect(lastRemovedQueueItem) {
         if (lastRemovedQueueItem != null) {
@@ -130,6 +170,15 @@ fun PlayerScreen(
     var seekFraction by remember { mutableFloatStateOf(0f) }
 
     val song = playbackState.currentSong
+
+    val shouldLoadInlineLyrics = playerStyleConfig.layout == PlayerLayout.APPLE_MUSIC &&
+        effectivePlayerStyleConfig.showInlineLyrics &&
+        song != null
+    LaunchedEffect(song?.videoId, shouldLoadInlineLyrics) {
+        if (shouldLoadInlineLyrics) {
+            viewModel.loadLyricsForCurrentSong(forceRefresh = false)
+        }
+    }
 
     val openArtistForSong: (Song) -> Unit = { targetSong ->
         dispatchArtistNavigation(
@@ -164,6 +213,22 @@ fun PlayerScreen(
         )
     }
 
+    if (showSaveQueueDialog) {
+        SaveQueueToPlaylistDialog(
+            queueSongs = playbackState.queue,
+            onDismiss = { showSaveQueueDialog = false },
+            onConfirm = { name, songsToSave ->
+                viewModel.createPlaylistFromSongs(name, songsToSave)
+                Toast.makeText(
+                    context,
+                    "Playlist \"$name\" dibuat (${songsToSave.size} lagu)",
+                    Toast.LENGTH_SHORT
+                ).show()
+                showSaveQueueDialog = false
+            }
+        )
+    }
+
     queueActionTarget?.let { (qIdx, qSong) ->
         val isCur = qIdx == playbackState.currentIndex
         val qDownloaded = qSong.videoId in cachedIds
@@ -187,8 +252,170 @@ fun PlayerScreen(
                 showQueueSheet = false
                 openArtistForSong(qSong)
             },
-            onDownload = { viewModel.downloadSong(qSong) },
-            onRemoveDownload = { viewModel.removeDownloadedSong(qSong.videoId) }
+            onDownload = if (qSong.isLocalFile) null else { { viewModel.downloadSong(qSong) } },
+            onRemoveDownload = if (qSong.isLocalFile) null else { { viewModel.removeDownloadedSong(qSong.videoId) } }
+        )
+    }
+
+    if (showPlayerMenuSheet && song != null) {
+        val songIsLiked = song.videoId in likedIds
+        val songIsDownloaded = song.videoId in cachedIds
+        val songIsDownloading = song.videoId in downloadingIds
+        ModalBottomSheet(
+            onDismissRequest = { showPlayerMenuSheet = false },
+            containerColor = SurfaceDark
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(bottom = 20.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CoverArt(song = song, decodeSizePx = 200, displaySize = 48.dp, cornerRadius = 8.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = song.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = song.artist,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                HorizontalDivider(color = DividerSubtle, modifier = Modifier.padding(vertical = 6.dp))
+
+                if (!song.isLocalFile) {
+                    PlayerMenuSheetItem(
+                        iconRes = R.drawable.ic_auto_awesome,
+                        label = "Mulai Radio",
+                        tint = AccentCoral,
+                        onClick = {
+                            viewModel.startSongRadio(song)
+                            showPlayerMenuSheet = false
+                        }
+                    )
+                }
+                PlayerMenuSheetItem(
+                    iconVector = Icons.Default.Add,
+                    label = "Tambah ke Playlist",
+                    onClick = {
+                        showPlayerMenuSheet = false
+                        showPlaylistDialog = true
+                    }
+                )
+                if (playbackState.queue.isNotEmpty()) {
+                    PlayerMenuSheetItem(
+                        iconRes = R.drawable.ic_playlist_add,
+                        label = "Simpan Antrean ke Playlist Baru",
+                        onClick = {
+                            showPlayerMenuSheet = false
+                            showSaveQueueDialog = true
+                        }
+                    )
+                }
+                PlayerMenuSheetItem(
+                    iconVector = if (songIsLiked) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                    label = if (songIsLiked) "Hapus dari Favorit" else "Tambah ke Favorit",
+                    tint = if (songIsLiked) AccentCoral else Color.White,
+                    onClick = {
+                        viewModel.toggleLike(song)
+                        showPlayerMenuSheet = false
+                    }
+                )
+                PlayerMenuSheetItem(
+                    iconVector = Icons.Default.Info,
+                    label = "Info Lagu",
+                    onClick = {
+                        showPlayerMenuSheet = false
+                        showSongInfoDialog = true
+                    }
+                )
+                PlayerMenuSheetItem(
+                    iconRes = R.drawable.ic_share,
+                    label = "Bagikan",
+                    onClick = {
+                        showPlayerMenuSheet = false
+                        shareSong(context, song)
+                    }
+                )
+                val nextLayout = if (playerStyleConfig.layout == PlayerLayout.NATIVE) {
+                    PlayerLayout.APPLE_MUSIC
+                } else {
+                    PlayerLayout.NATIVE
+                }
+                PlayerMenuSheetItem(
+                    iconRes = R.drawable.ic_settings,
+                    label = "Ganti Tampilan: ${nextLayout.label}",
+                    onClick = {
+                        viewModel.updatePlayerStyleConfig { it.copy(layout = nextLayout) }
+                        showPlayerMenuSheet = false
+                    }
+                )
+                if (!song.isLocalFile) {
+                    when {
+                        songIsDownloaded -> {
+                            PlayerMenuSheetItem(
+                                iconRes = R.drawable.ic_download_done,
+                                label = "Hapus Unduhan Offline",
+                                tint = AccentCoral,
+                                onClick = {
+                                    showPlayerMenuSheet = false
+                                    showRemoveDownloadDialog = true
+                                }
+                            )
+                        }
+                        songIsDownloading -> {
+                            PlayerMenuSheetItem(
+                                iconRes = R.drawable.ic_download,
+                                label = "Sedang Mengunduh...",
+                                tint = AccentCoral,
+                                onClick = { showPlayerMenuSheet = false }
+                            )
+                        }
+                        else -> {
+                            PlayerMenuSheetItem(
+                                iconRes = R.drawable.ic_download,
+                                label = "Unduh Lagu",
+                                onClick = {
+                                    viewModel.downloadSong(song)
+                                    showPlayerMenuSheet = false
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSongInfoDialog && song != null) {
+        val songIsLiked = song.videoId in likedIds
+        val songIsDownloaded = song.videoId in cachedIds
+        val fullPlayCount = viewModel.getFullPlayCount(song.videoId)
+        SongInfoDialog(
+            song = song,
+            audioQuality = audioQuality,
+            isLiked = songIsLiked,
+            isCached = songIsDownloaded,
+            fullPlayCount = fullPlayCount,
+            onDismiss = { showSongInfoDialog = false }
         )
     }
 
@@ -224,16 +451,23 @@ fun PlayerScreen(
     }
 
     if (showQueueSheet) {
-        val indexedQueue = remember(playbackState.queue) {
-            playbackState.queue.mapIndexed { idx, s -> idx to s }
-        }
         val currentIdx = playbackState.currentIndex
-        val currentEntry = indexedQueue.getOrNull(currentIdx)
-        val previousEntries = remember(indexedQueue, currentIdx) {
-            if (currentIdx > 0) indexedQueue.subList(0, currentIdx) else emptyList()
+        val orderedEntries = remember(playbackState.queue, playbackState.playbackOrder) {
+            val q = playbackState.queue
+            val order = playbackState.playbackOrder
+                .filter { it in q.indices }
+                .ifEmpty { q.indices.toList() }
+            order.map { idx -> idx to q[idx] }
         }
-        val upcomingAll = remember(indexedQueue, currentIdx) {
-            indexedQueue.drop((currentIdx + 1).coerceAtLeast(0))
+        val currentPos = remember(orderedEntries, currentIdx) {
+            orderedEntries.indexOfFirst { it.first == currentIdx }
+        }
+        val playedEntries = remember(orderedEntries, currentPos) {
+            if (currentPos > 0) orderedEntries.subList(0, currentPos) else emptyList()
+        }
+        val currentEntry = orderedEntries.getOrNull(currentPos)
+        val upcomingAll = remember(orderedEntries, currentPos) {
+            if (currentPos >= 0) orderedEntries.drop(currentPos + 1) else orderedEntries
         }
         val upcomingManual = remember(upcomingAll) {
             upcomingAll.filter { !it.second.isAutoRadio }
@@ -246,6 +480,11 @@ fun PlayerScreen(
             "q_up_${s.queueEntryId.ifBlank { "${idx}_${s.videoId}" }}"
 
         val queueListState = rememberLazyListState()
+        LaunchedEffect(showQueueSheet) {
+            if (showQueueSheet && currentPos > 0) {
+                queueListState.scrollToItem(currentPos)
+            }
+        }
         val reorderableQueueState = rememberReorderableLazyListState(queueListState) { from, to ->
             val fromKey = from.key as? String ?: return@rememberReorderableLazyListState
             val toKey = to.key as? String ?: return@rememberReorderableLazyListState
@@ -320,6 +559,116 @@ fun PlayerScreen(
                     }
                 }
 
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val shuffleActive = playbackState.shuffleEnabled
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (shuffleActive) AccentCoral.copy(alpha = 0.22f) else SurfaceElevated,
+                        border = if (shuffleActive) BorderStroke(1.dp, AccentCoral.copy(alpha = 0.7f)) else null,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = viewModel::toggleShuffle)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_shuffle),
+                                contentDescription = "Acak",
+                                tint = if (shuffleActive) AccentCoral else TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Acak",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (shuffleActive) Color.White else TextSecondary,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+
+                    val repeatActive = playbackState.repeatMode != Player.REPEAT_MODE_OFF
+                    val repeatIconRes = if (playbackState.repeatMode == Player.REPEAT_MODE_ONE) {
+                        R.drawable.ic_repeat_one
+                    } else {
+                        R.drawable.ic_repeat
+                    }
+                    val repeatLabel = when (playbackState.repeatMode) {
+                        Player.REPEAT_MODE_ALL -> "Ulangi Semua"
+                        Player.REPEAT_MODE_ONE -> "Ulangi 1"
+                        else -> "Ulangi"
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (repeatActive) AccentCoral.copy(alpha = 0.22f) else SurfaceElevated,
+                        border = if (repeatActive) BorderStroke(1.dp, AccentCoral.copy(alpha = 0.7f)) else null,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = viewModel::cycleRepeatMode)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            Icon(
+                                painter = painterResource(repeatIconRes),
+                                contentDescription = "Ulangi",
+                                tint = if (repeatActive) AccentCoral else TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = repeatLabel,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (repeatActive) Color.White else TextSecondary,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+
+                if (playbackState.queue.isNotEmpty()) {
+                    Surface(
+                        color = SurfaceElevated,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { showSaveQueueDialog = true }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_playlist_add),
+                                contentDescription = null,
+                                tint = AccentCoral,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Simpan Antrean ke Playlist Baru",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color.White,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+
                 lastRemovedQueueItem?.let { removed ->
                     QueueRemovalUndoBanner(
                         removedTitle = removed.song.title,
@@ -334,52 +683,63 @@ fun PlayerScreen(
                         .fillMaxWidth()
                         .heightIn(max = 420.dp)
                 ) {
-                    if (currentEntry != null) {
-                        item(key = "q_hdr_current") {
-                            QueueSectionLabel("Sedang Diputar")
+                    if (playedEntries.isNotEmpty()) {
+                        items(
+                            playedEntries,
+                            key = { "q_played_${it.second.queueEntryId.ifBlank { "${it.first}_${it.second.videoId}" }}" }
+                        ) { entry ->
+                            val (idx, item) = entry
+                            QueueItemRow(
+                                item = item,
+                                isCurrent = false,
+                                onJump = {
+                                    viewModel.jumpToQueueIndex(idx)
+                                    showQueueSheet = false
+                                },
+                                onOpenActions = { queueActionTarget = entry },
+                                onOpenArtist = {
+                                    showQueueSheet = false
+                                    openArtistForSong(item)
+                                },
+                                modifier = Modifier.alpha(0.62f)
+                            )
                         }
+                    }
+
+                    if (currentEntry != null) {
                         item(key = "q_cur_${currentEntry.second.queueEntryId.ifBlank { "${currentEntry.first}_${currentEntry.second.videoId}" }}") {
                             QueueItemRow(
-                                index = currentEntry.first,
                                 item = currentEntry.second,
                                 isCurrent = true,
-                                isDownloaded = currentEntry.second.videoId in cachedIds,
-                                isDownloading = currentEntry.second.videoId in downloadingIds,
-                                onDownload = { viewModel.downloadSong(currentEntry.second) },
                                 onJump = {
                                     viewModel.jumpToQueueIndex(currentEntry.first)
                                     showQueueSheet = false
                                 },
-                                onRemove = {},
                                 onOpenActions = { queueActionTarget = currentEntry },
                                 onOpenArtist = {
                                     showQueueSheet = false
                                     openArtistForSong(currentEntry.second)
-                                }
+                                },
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(AccentCoral.copy(alpha = 0.14f))
                             )
                         }
                     }
 
                     if (upcomingManual.isNotEmpty()) {
-                        item(key = "q_hdr_manual") {
-                            QueueSectionLabel("Berikutnya di Antrean")
-                        }
                         items(upcomingManual, key = { upcomingItemKey(it.first, it.second) }) { entry ->
                             val (idx, item) = entry
                             val itemKey = upcomingItemKey(idx, item)
                             ReorderableItem(reorderableQueueState, key = itemKey) { isDragging ->
                                 QueueItemRow(
-                                    index = idx,
                                     item = item,
                                     isCurrent = false,
-                                    isDownloaded = item.videoId in cachedIds,
-                                    isDownloading = item.videoId in downloadingIds,
-                                    onDownload = { viewModel.downloadSong(item) },
                                     onJump = {
                                         viewModel.jumpToQueueIndex(idx)
                                         showQueueSheet = false
                                     },
-                                    onRemove = { viewModel.removeFromQueue(idx) },
                                     onOpenActions = { queueActionTarget = entry },
                                     onOpenArtist = {
                                         showQueueSheet = false
@@ -398,24 +758,35 @@ fun PlayerScreen(
 
                     if (upcomingRadio.isNotEmpty()) {
                         item(key = "q_hdr_radio") {
-                            QueueSectionLabel("Putar Otomatis (Sejenis)")
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = "Putar Otomatis",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AccentCoral
+                                )
+                                Text(
+                                    text = "Lagu sejenis setelah antrean berakhir",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary
+                                )
+                            }
                         }
                         items(upcomingRadio, key = { upcomingItemKey(it.first, it.second) }) { entry ->
                             val (idx, item) = entry
                             val itemKey = upcomingItemKey(idx, item)
                             ReorderableItem(reorderableQueueState, key = itemKey) { isDragging ->
                                 QueueItemRow(
-                                    index = idx,
                                     item = item,
                                     isCurrent = false,
-                                    isDownloaded = item.videoId in cachedIds,
-                                    isDownloading = item.videoId in downloadingIds,
-                                    onDownload = { viewModel.downloadSong(item) },
                                     onJump = {
                                         viewModel.jumpToQueueIndex(idx)
                                         showQueueSheet = false
                                     },
-                                    onRemove = { viewModel.removeFromQueue(idx) },
                                     onOpenActions = { queueActionTarget = entry },
                                     onOpenArtist = {
                                         showQueueSheet = false
@@ -430,34 +801,13 @@ fun PlayerScreen(
                                 )
                             }
                         }
-                    }
-
-                    if (previousEntries.isNotEmpty()) {
-                        item(key = "q_hdr_prev") {
-                            QueueSectionLabel("Sebelumnya")
-                        }
-                        items(
-                            previousEntries,
-                            key = { "q_prev_${it.second.queueEntryId.ifBlank { "${it.first}_${it.second.videoId}" }}" }
-                        ) { entry ->
-                            val (idx, item) = entry
-                            QueueItemRow(
-                                index = idx,
-                                item = item,
-                                isCurrent = false,
-                                isDownloaded = item.videoId in cachedIds,
-                                isDownloading = item.videoId in downloadingIds,
-                                onDownload = { viewModel.downloadSong(item) },
-                                onJump = {
-                                    viewModel.jumpToQueueIndex(idx)
-                                    showQueueSheet = false
-                                },
-                                onRemove = { viewModel.removeFromQueue(idx) },
-                                onOpenActions = { queueActionTarget = entry },
-                                onOpenArtist = {
-                                    showQueueSheet = false
-                                    openArtistForSong(item)
-                                }
+                    } else if (upcomingManual.isEmpty() && !autoplayEnabled) {
+                        item(key = "q_footer_end") {
+                            Text(
+                                text = "Akhir antrean · Aktifkan Putar Otomatis untuk lanjut lagu sejenis",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
                             )
                         }
                     }
@@ -466,96 +816,267 @@ fun PlayerScreen(
         }
     }
 
-    Scaffold(
-        containerColor = AmoledBlack,
-        contentWindowInsets = WindowInsets.safeDrawing
-    ) { innerPadding ->
-        if (song == null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("Tidak ada lagu yang diputar", color = TextSecondary)
-                    Spacer(Modifier.height(12.dp))
-                    TextButton(onClick = onBack) { Text("Kembali") }
-                }
-            }
-            return@Scaffold
-        }
+    val ambientPalette = rememberCoverAmbientPalette(
+        song = song,
+        enabled = effectiveDynamicBackdrop
+    )
+    val isAppleImmersiveMode = playerStyleConfig.layout == PlayerLayout.APPLE_MUSIC &&
+        effectiveDynamicBackdrop &&
+        !themeSpec.trueOledBlack &&
+        song != null
 
-        val isLiked = song.videoId in likedIds
-        val isDownloaded = song.videoId in cachedIds
-        val isDownloading = song.videoId in downloadingIds
-        val durationMs = playbackState.durationMs.coerceAtLeast(1L)
-        val liveFraction = (playbackState.positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-        val displayFraction = if (isSeeking) seekFraction else liveFraction
-        val displayPosMs = if (isSeeking) (seekFraction * durationMs).toLong() else playbackState.positionMs
-
-        val onDownloadOrRemove: () -> Unit = {
-            if (isDownloaded) {
-                showRemoveDownloadDialog = true
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(AmoledBlack)
+    ) {
+        if (!isAppleImmersiveMode && effectiveDynamicBackdrop && song != null) {
+            if (themeSpec.enableBlur) {
+                BlurredArtworkBackdrop(
+                    song = song,
+                    ambientPalette = ambientPalette,
+                    enableBlur = true,
+                    scrimAlpha = 0.52f,
+                    modifier = Modifier.matchParentSize()
+                )
             } else {
-                viewModel.downloadSong(song)
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.0f to ambientPalette.primary,
+                                    0.50f to ambientPalette.secondary,
+                                    1.0f to ambientPalette.base
+                                )
+                            )
+                        )
+                )
             }
         }
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentWindowInsets = WindowInsets.safeDrawing
+        ) { innerPadding ->
+            if (song == null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("Tidak ada lagu yang diputar", color = TextSecondary)
+                        Spacer(Modifier.height(12.dp))
+                        TextButton(onClick = onBack) { Text("Kembali") }
+                    }
+                }
+                return@Scaffold
+            }
 
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            val isLandscapeCompact = maxWidth > maxHeight && maxHeight < 560.dp
-            val isCompactPortrait = !isLandscapeCompact && maxHeight < 640.dp
-            val isNarrowWidth = maxWidth < 360.dp
+            val isLiked = song.videoId in likedIds
+            val durationMs = playbackState.durationMs.coerceAtLeast(1L)
+            val liveFraction = (playbackState.positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+            val displayFraction = if (isSeeking) seekFraction else liveFraction
+            val displayPosMs = if (isSeeking) (seekFraction * durationMs).toLong() else playbackState.positionMs
 
-            when {
-                isLandscapeCompact -> {
-                    val landscapeArtSize = ((maxHeight - 72.dp).coerceIn(104.dp, 240.dp))
-                        .coerceAtMost(maxWidth * 0.36f)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                    ) {
-                        PlayerTopBar(
-                            onBack = onBack,
-                            onAddToPlaylist = { showPlaylistDialog = true },
-                            compact = true
+            if (playerStyleConfig.layout == PlayerLayout.APPLE_MUSIC) {
+                val effectiveOffsetMs = lyricsOffsets[song.videoId]
+                    ?: ((lyricsState as? LyricsUiState.Loaded)?.result?.takeIf { it.videoId == song.videoId }?.offsetMs ?: 0L)
+                val inlineLyric = remember(
+                    effectivePlayerStyleConfig.showInlineLyrics,
+                    song.videoId,
+                    lyricsState,
+                    lyricsEnhancement,
+                    lyricsDisplayPrefs,
+                    displayPosMs,
+                    effectiveOffsetMs
+                ) {
+                    if (!effectivePlayerStyleConfig.showInlineLyrics) {
+                        null
+                    } else {
+                        resolveInlineLyricFrame(
+                            songVideoId = song.videoId,
+                            lyricsState = lyricsState,
+                            enhancement = lyricsEnhancement,
+                            displayPrefs = lyricsDisplayPrefs,
+                            positionMs = displayPosMs,
+                            offsetMs = effectiveOffsetMs
                         )
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(20.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier.fillMaxHeight(),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CoverArt(
-                                    song = song,
-                                    decodeSizePx = 512,
-                                    displaySize = landscapeArtSize,
-                                    cornerRadius = 14.dp
-                                )
-                            }
+                    }
+                }
+                AppleMusicPlayerLayout(
+                    song = song,
+                    playbackState = playbackState,
+                    audioQuality = audioQuality,
+                    isLiked = isLiked,
+                    styleConfig = effectivePlayerStyleConfig,
+                    displayFraction = displayFraction,
+                    displayPosMs = displayPosMs,
+                    durationMs = playbackState.durationMs,
+                    inlineLyric = inlineLyric,
+                    onSeekPreview = {
+                        isSeeking = true
+                        seekFraction = it
+                    },
+                    onSeekCommit = { committedFraction ->
+                        viewModel.seekTo((committedFraction * durationMs).toLong())
+                        isSeeking = false
+                    },
+                    onSeekCancel = { isSeeking = false },
+                    onBack = onBack,
+                    onOpenMenu = { showPlayerMenuSheet = true },
+                    onOpenArtist = { openArtistForSong(song) },
+                    onToggleLike = { viewModel.toggleLike(song) },
+                    onRetry = viewModel::retryCurrentTrack,
+                    onSkipPrevious = viewModel::skipPrevious,
+                    onTogglePlayPause = viewModel::togglePlayPause,
+                    onSkipNext = viewModel::skipNext,
+                    onOpenQuality = { showQualityDialog = true },
+                    onOpenLyrics = onOpenLyrics,
+                    onOpenQueue = { showQueueSheet = true },
+                    onOpenSongInfo = { showSongInfoDialog = true },
+                    ambientPalette = ambientPalette,
+                    contentPadding = innerPadding,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                val swipeState = rememberPlayerSwipeDismissState(
+                    enabled = playerStyleConfig.swipeToDismiss,
+                    onDismiss = onBack
+                )
+
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .graphicsLayer { translationY = swipeState.offsetY }
+                ) {
+                    val isLandscapeCompact = maxWidth > maxHeight && maxHeight < 560.dp
+                    val isCompactPortrait = !isLandscapeCompact && maxHeight < 640.dp
+                    val isNarrowWidth = maxWidth < 360.dp
+
+                    when {
+                        isLandscapeCompact -> {
+                            val landscapeArtSize = ((maxHeight - 72.dp).coerceIn(104.dp, 240.dp))
+                                .coerceAtMost(maxWidth * 0.36f)
                             Column(
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .verticalScroll(rememberScrollState()),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    .fillMaxSize()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp)
                             ) {
+                                PlayerTopBar(
+                                    onBack = onBack,
+                                    onOpenMenu = { showPlayerMenuSheet = true },
+                                    compact = true,
+                                    modifier = swipeState.gestureModifier
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier.fillMaxHeight(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        ScaledPlayerCoverArt(
+                                            song = song,
+                                            isPlaying = playbackState.isPlaying,
+                                            scaleAnimationEnabled = effectiveCoverScaleAnimation,
+                                            cornerRadius = 14.dp,
+                                            modifier = Modifier.size(landscapeArtSize)
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .verticalScroll(rememberScrollState()),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        PlayerMetadataRow(
+                                            song = song,
+                                            isLiked = isLiked,
+                                            onOpenArtist = { openArtistForSong(song) },
+                                            onToggleLike = { viewModel.toggleLike(song) },
+                                            compact = true
+                                        )
+                                        PlayerErrorBanner(
+                                            errorMessage = playbackState.errorMessage,
+                                            onRetry = viewModel::retryCurrentTrack
+                                        )
+                                        PlayerSeekbar(
+                                            displayFraction = displayFraction,
+                                            displayPosMs = displayPosMs,
+                                            durationMs = playbackState.durationMs,
+                                            showRemainingTime = playerStyleConfig.showRemainingTime,
+                                            onSeekPreview = {
+                                                isSeeking = true
+                                                seekFraction = it
+                                            },
+                                            onSeekCommit = {
+                                                viewModel.seekTo((seekFraction * durationMs).toLong())
+                                                isSeeking = false
+                                            }
+                                        )
+                                        PlayerTransportControls(
+                                            isPlaying = playbackState.isPlaying,
+                                            isBuffering = playbackState.isBuffering,
+                                            shuffleEnabled = playbackState.shuffleEnabled,
+                                            repeatMode = playbackState.repeatMode,
+                                            onToggleShuffle = viewModel::toggleShuffle,
+                                            onSkipPrevious = viewModel::skipPrevious,
+                                            onTogglePlayPause = viewModel::togglePlayPause,
+                                            onSkipNext = viewModel::skipNext,
+                                            onCycleRepeatMode = viewModel::cycleRepeatMode,
+                                            compact = true
+                                        )
+                                        Spacer(Modifier.height(4.dp))
+                                        PlayerUtilityBar(
+                                            audioQuality = audioQuality,
+                                            onOpenQuality = { showQualityDialog = true },
+                                            onOpenLyrics = onOpenLyrics,
+                                            onOpenQueue = { showQueueSheet = true },
+                                            compact = true
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        isCompactPortrait -> {
+                            val artSize = (maxHeight * 0.26f)
+                                .coerceIn(96.dp, 260.dp)
+                                .coerceAtMost((maxWidth - 48.dp).coerceAtLeast(96.dp))
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                PlayerTopBar(
+                                    onBack = onBack,
+                                    onOpenMenu = { showPlayerMenuSheet = true },
+                                    compact = true,
+                                    modifier = swipeState.gestureModifier
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                ScaledPlayerCoverArt(
+                                    song = song,
+                                    isPlaying = playbackState.isPlaying,
+                                    scaleAnimationEnabled = effectiveCoverScaleAnimation,
+                                    cornerRadius = 14.dp,
+                                    modifier = Modifier.size(artSize)
+                                )
+                                Spacer(Modifier.height(12.dp))
                                 PlayerMetadataRow(
                                     song = song,
                                     isLiked = isLiked,
-                                    isDownloaded = isDownloaded,
-                                    isDownloading = isDownloading,
                                     onOpenArtist = { openArtistForSong(song) },
-                                    onDownloadOrRemove = onDownloadOrRemove,
                                     onToggleLike = { viewModel.toggleLike(song) },
                                     compact = true
                                 )
@@ -563,10 +1084,12 @@ fun PlayerScreen(
                                     errorMessage = playbackState.errorMessage,
                                     onRetry = viewModel::retryCurrentTrack
                                 )
+                                Spacer(Modifier.height(8.dp))
                                 PlayerSeekbar(
                                     displayFraction = displayFraction,
                                     displayPosMs = displayPosMs,
                                     durationMs = playbackState.durationMs,
+                                    showRemainingTime = playerStyleConfig.showRemainingTime,
                                     onSeekPreview = {
                                         isSeeking = true
                                         seekFraction = it
@@ -576,6 +1099,7 @@ fun PlayerScreen(
                                         isSeeking = false
                                     }
                                 )
+                                Spacer(Modifier.height(8.dp))
                                 PlayerTransportControls(
                                     isPlaying = playbackState.isPlaying,
                                     isBuffering = playbackState.isBuffering,
@@ -588,180 +1112,103 @@ fun PlayerScreen(
                                     onCycleRepeatMode = viewModel::cycleRepeatMode,
                                     compact = true
                                 )
-                                Spacer(Modifier.height(4.dp))
+                                Spacer(Modifier.height(12.dp))
                                 PlayerUtilityBar(
                                     audioQuality = audioQuality,
                                     onOpenQuality = { showQualityDialog = true },
                                     onOpenLyrics = onOpenLyrics,
                                     onOpenQueue = { showQueueSheet = true },
-                                    compact = true
+                                    compact = isNarrowWidth
+                                )
+                                Spacer(Modifier.height(8.dp))
+                            }
+                        }
+
+                        else -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(swipeState.gestureModifier)
+                                    .padding(horizontal = 24.dp, vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                PlayerTopBar(
+                                    onBack = onBack,
+                                    onOpenMenu = { showPlayerMenuSheet = true },
+                                    compact = false
+                                )
+
+                                Spacer(Modifier.weight(0.4f))
+
+                                ScaledPlayerCoverArt(
+                                    song = song,
+                                    isPlaying = playbackState.isPlaying,
+                                    scaleAnimationEnabled = effectiveCoverScaleAnimation,
+                                    cornerRadius = 18.dp,
+                                    modifier = Modifier
+                                        .fillMaxWidth(0.76f)
+                                        .sizeIn(maxWidth = 288.dp, maxHeight = 288.dp)
+                                        .aspectRatio(1f)
+                                )
+
+                                Spacer(Modifier.height(20.dp))
+
+                                PlayerMetadataRow(
+                                    song = song,
+                                    isLiked = isLiked,
+                                    onOpenArtist = { openArtistForSong(song) },
+                                    onToggleLike = { viewModel.toggleLike(song) },
+                                    compact = false
+                                )
+
+                                PlayerErrorBanner(
+                                    errorMessage = playbackState.errorMessage,
+                                    onRetry = viewModel::retryCurrentTrack
+                                )
+
+                                Spacer(Modifier.height(16.dp))
+
+                                PlayerSeekbar(
+                                    displayFraction = displayFraction,
+                                    displayPosMs = displayPosMs,
+                                    durationMs = playbackState.durationMs,
+                                    showRemainingTime = playerStyleConfig.showRemainingTime,
+                                    onSeekPreview = {
+                                        isSeeking = true
+                                        seekFraction = it
+                                    },
+                                    onSeekCommit = {
+                                        viewModel.seekTo((seekFraction * durationMs).toLong())
+                                        isSeeking = false
+                                    }
+                                )
+
+                                Spacer(Modifier.height(14.dp))
+
+                                PlayerTransportControls(
+                                    isPlaying = playbackState.isPlaying,
+                                    isBuffering = playbackState.isBuffering,
+                                    shuffleEnabled = playbackState.shuffleEnabled,
+                                    repeatMode = playbackState.repeatMode,
+                                    onToggleShuffle = viewModel::toggleShuffle,
+                                    onSkipPrevious = viewModel::skipPrevious,
+                                    onTogglePlayPause = viewModel::togglePlayPause,
+                                    onSkipNext = viewModel::skipNext,
+                                    onCycleRepeatMode = viewModel::cycleRepeatMode,
+                                    compact = false
+                                )
+
+                                Spacer(Modifier.weight(1f))
+
+                                PlayerUtilityBar(
+                                    audioQuality = audioQuality,
+                                    onOpenQuality = { showQualityDialog = true },
+                                    onOpenLyrics = onOpenLyrics,
+                                    onOpenQueue = { showQueueSheet = true },
+                                    compact = isNarrowWidth
                                 )
                             }
                         }
-                    }
-                }
-
-                isCompactPortrait -> {
-                    val artSize = (maxHeight * 0.26f)
-                        .coerceIn(96.dp, 260.dp)
-                        .coerceAtMost((maxWidth - 48.dp).coerceAtLeast(96.dp))
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 20.dp, vertical = 6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        PlayerTopBar(
-                            onBack = onBack,
-                            onAddToPlaylist = { showPlaylistDialog = true },
-                            compact = true
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        CoverArt(
-                            song = song,
-                            decodeSizePx = 512,
-                            displaySize = artSize,
-                            cornerRadius = 14.dp
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        PlayerMetadataRow(
-                            song = song,
-                            isLiked = isLiked,
-                            isDownloaded = isDownloaded,
-                            isDownloading = isDownloading,
-                            onOpenArtist = { openArtistForSong(song) },
-                            onDownloadOrRemove = onDownloadOrRemove,
-                            onToggleLike = { viewModel.toggleLike(song) },
-                            compact = true
-                        )
-                        PlayerErrorBanner(
-                            errorMessage = playbackState.errorMessage,
-                            onRetry = viewModel::retryCurrentTrack
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        PlayerSeekbar(
-                            displayFraction = displayFraction,
-                            displayPosMs = displayPosMs,
-                            durationMs = playbackState.durationMs,
-                            onSeekPreview = {
-                                isSeeking = true
-                                seekFraction = it
-                            },
-                            onSeekCommit = {
-                                viewModel.seekTo((seekFraction * durationMs).toLong())
-                                isSeeking = false
-                            }
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        PlayerTransportControls(
-                            isPlaying = playbackState.isPlaying,
-                            isBuffering = playbackState.isBuffering,
-                            shuffleEnabled = playbackState.shuffleEnabled,
-                            repeatMode = playbackState.repeatMode,
-                            onToggleShuffle = viewModel::toggleShuffle,
-                            onSkipPrevious = viewModel::skipPrevious,
-                            onTogglePlayPause = viewModel::togglePlayPause,
-                            onSkipNext = viewModel::skipNext,
-                            onCycleRepeatMode = viewModel::cycleRepeatMode,
-                            compact = true
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        PlayerUtilityBar(
-                            audioQuality = audioQuality,
-                            onOpenQuality = { showQualityDialog = true },
-                            onOpenLyrics = onOpenLyrics,
-                            onOpenQueue = { showQueueSheet = true },
-                            compact = isNarrowWidth
-                        )
-                        Spacer(Modifier.height(8.dp))
-                    }
-                }
-
-                else -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 24.dp, vertical = 8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        PlayerTopBar(
-                            onBack = onBack,
-                            onAddToPlaylist = { showPlaylistDialog = true },
-                            compact = false
-                        )
-
-                        Spacer(Modifier.weight(0.4f))
-
-                        CoverArt(
-                            song = song,
-                            decodeSizePx = 512,
-                            displaySize = null,
-                            cornerRadius = 18.dp,
-                            modifier = Modifier
-                                .fillMaxWidth(0.76f)
-                                .sizeIn(maxWidth = 288.dp, maxHeight = 288.dp)
-                                .aspectRatio(1f)
-                        )
-
-                        Spacer(Modifier.height(20.dp))
-
-                        PlayerMetadataRow(
-                            song = song,
-                            isLiked = isLiked,
-                            isDownloaded = isDownloaded,
-                            isDownloading = isDownloading,
-                            onOpenArtist = { openArtistForSong(song) },
-                            onDownloadOrRemove = onDownloadOrRemove,
-                            onToggleLike = { viewModel.toggleLike(song) },
-                            compact = false
-                        )
-
-                        PlayerErrorBanner(
-                            errorMessage = playbackState.errorMessage,
-                            onRetry = viewModel::retryCurrentTrack
-                        )
-
-                        Spacer(Modifier.height(16.dp))
-
-                        PlayerSeekbar(
-                            displayFraction = displayFraction,
-                            displayPosMs = displayPosMs,
-                            durationMs = playbackState.durationMs,
-                            onSeekPreview = {
-                                isSeeking = true
-                                seekFraction = it
-                            },
-                            onSeekCommit = {
-                                viewModel.seekTo((seekFraction * durationMs).toLong())
-                                isSeeking = false
-                            }
-                        )
-
-                        Spacer(Modifier.height(14.dp))
-
-                        PlayerTransportControls(
-                            isPlaying = playbackState.isPlaying,
-                            isBuffering = playbackState.isBuffering,
-                            shuffleEnabled = playbackState.shuffleEnabled,
-                            repeatMode = playbackState.repeatMode,
-                            onToggleShuffle = viewModel::toggleShuffle,
-                            onSkipPrevious = viewModel::skipPrevious,
-                            onTogglePlayPause = viewModel::togglePlayPause,
-                            onSkipNext = viewModel::skipNext,
-                            onCycleRepeatMode = viewModel::cycleRepeatMode,
-                            compact = false
-                        )
-
-                        Spacer(Modifier.weight(1f))
-
-                        PlayerUtilityBar(
-                            audioQuality = audioQuality,
-                            onOpenQuality = { showQualityDialog = true },
-                            onOpenLyrics = onOpenLyrics,
-                            onOpenQueue = { showQueueSheet = true },
-                            compact = isNarrowWidth
-                        )
                     }
                 }
             }
@@ -772,11 +1219,12 @@ fun PlayerScreen(
 @Composable
 private fun PlayerTopBar(
     onBack: () -> Unit,
-    onAddToPlaylist: () -> Unit,
-    compact: Boolean
+    onOpenMenu: () -> Unit,
+    compact: Boolean,
+    modifier: Modifier = Modifier
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -792,10 +1240,10 @@ private fun PlayerTopBar(
             color = TextSecondary
         )
         IconButton(
-            onClick = onAddToPlaylist,
+            onClick = onOpenMenu,
             modifier = if (compact) Modifier.size(40.dp) else Modifier
         ) {
-            Icon(Icons.Default.Add, contentDescription = "Tambah ke playlist", tint = Color.White)
+            Icon(Icons.Default.MoreVert, contentDescription = "Menu lagu", tint = Color.White)
         }
     }
 }
@@ -804,10 +1252,7 @@ private fun PlayerTopBar(
 private fun PlayerMetadataRow(
     song: Song,
     isLiked: Boolean,
-    isDownloaded: Boolean,
-    isDownloading: Boolean,
     onOpenArtist: () -> Unit,
-    onDownloadOrRemove: () -> Unit,
     onToggleLike: () -> Unit,
     compact: Boolean
 ) {
@@ -837,32 +1282,6 @@ private fun PlayerMetadataRow(
                     .padding(vertical = 2.dp)
             )
         }
-        if (isDownloading) {
-            Box(
-                modifier = Modifier.size(if (compact) 40.dp else 48.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(20.dp),
-                    strokeWidth = 2.dp,
-                    color = AccentCoral
-                )
-            }
-        } else {
-            IconButton(
-                onClick = onDownloadOrRemove,
-                modifier = if (compact) Modifier.size(40.dp) else Modifier
-            ) {
-                Icon(
-                    painter = painterResource(
-                        if (isDownloaded) R.drawable.ic_download_done else R.drawable.ic_download
-                    ),
-                    contentDescription = if (isDownloaded) "Tersimpan offline" else "Unduh lagu",
-                    tint = if (isDownloaded) AccentCoral else TextSecondary,
-                    modifier = Modifier.size(if (compact) 22.dp else 24.dp)
-                )
-            }
-        }
         IconButton(
             onClick = onToggleLike,
             modifier = if (compact) Modifier.size(40.dp) else Modifier
@@ -878,7 +1297,7 @@ private fun PlayerMetadataRow(
 }
 
 @Composable
-private fun PlayerErrorBanner(
+internal fun PlayerErrorBanner(
     errorMessage: String?,
     onRetry: () -> Unit
 ) {
@@ -908,6 +1327,7 @@ private fun PlayerSeekbar(
     displayFraction: Float,
     displayPosMs: Long,
     durationMs: Long,
+    showRemainingTime: Boolean,
     onSeekPreview: (Float) -> Unit,
     onSeekCommit: () -> Unit
 ) {
@@ -927,7 +1347,12 @@ private fun PlayerSeekbar(
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(formatDurationMs(displayPosMs), style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-        Text(formatDurationMs(durationMs), style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+        val rightTime = if (showRemainingTime) {
+            "-${formatDurationMs((durationMs - displayPosMs).coerceAtLeast(0L))}"
+        } else {
+            formatDurationMs(durationMs)
+        }
+        Text(rightTime, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
     }
 }
 
@@ -944,6 +1369,7 @@ private fun PlayerTransportControls(
     onCycleRepeatMode: () -> Unit,
     compact: Boolean
 ) {
+    val themeSpec = LocalThemeSpec.current
     val playBtnSize = if (compact) 56.dp else 68.dp
     val skipBtnSize = if (compact) 42.dp else 48.dp
     val skipIconSize = if (compact) 28.dp else 34.dp
@@ -971,6 +1397,7 @@ private fun PlayerTransportControls(
         Box(
             modifier = Modifier
                 .size(playBtnSize)
+                .pressBounce(themeSpec.allowPressBounce)
                 .clip(CircleShape)
                 .background(AccentCoral)
                 .clickable(onClick = onTogglePlayPause),
@@ -1030,9 +1457,12 @@ private fun PlayerUtilityBar(
     onOpenQueue: () -> Unit,
     compact: Boolean
 ) {
+    val themeSpec = LocalThemeSpec.current
     val chipPadH = if (compact) 10.dp else 14.dp
     val lyricsPadH = if (compact) 12.dp else 16.dp
     val chipPadV = if (compact) 7.dp else 9.dp
+    val chipShape = RoundedCornerShape(20.dp)
+    val chipColor = if (themeSpec.isLiquidGlass) Color.Transparent else SurfaceElevated
 
     Row(
         modifier = Modifier
@@ -1043,10 +1473,13 @@ private fun PlayerUtilityBar(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = SurfaceElevated,
+            shape = chipShape,
+            color = chipColor,
             modifier = Modifier
-                .clip(RoundedCornerShape(20.dp))
+                .pressBounce(themeSpec.allowPressBounce)
+                .liquidGlassSurface(chipShape, SurfaceElevated, enabled = themeSpec.isLiquidGlass)
+                .oledOutlineBorder(chipShape, DividerSubtle, enabled = themeSpec.trueOledBlack)
+                .clip(chipShape)
                 .clickable(onClick = onOpenQuality)
         ) {
             Text(
@@ -1059,10 +1492,13 @@ private fun PlayerUtilityBar(
         }
 
         Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = SurfaceElevated,
+            shape = chipShape,
+            color = chipColor,
             modifier = Modifier
-                .clip(RoundedCornerShape(20.dp))
+                .pressBounce(themeSpec.allowPressBounce)
+                .liquidGlassSurface(chipShape, SurfaceElevated, enabled = themeSpec.isLiquidGlass)
+                .oledOutlineBorder(chipShape, DividerSubtle, enabled = themeSpec.trueOledBlack)
+                .clip(chipShape)
                 .clickable(onClick = onOpenLyrics)
         ) {
             Row(
@@ -1081,10 +1517,13 @@ private fun PlayerUtilityBar(
         }
 
         Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = SurfaceElevated,
+            shape = chipShape,
+            color = chipColor,
             modifier = Modifier
-                .clip(RoundedCornerShape(20.dp))
+                .pressBounce(themeSpec.allowPressBounce)
+                .liquidGlassSurface(chipShape, SurfaceElevated, enabled = themeSpec.isLiquidGlass)
+                .oledOutlineBorder(chipShape, DividerSubtle, enabled = themeSpec.trueOledBlack)
+                .clip(chipShape)
                 .clickable(onClick = onOpenQueue)
         ) {
             Row(
@@ -1105,26 +1544,10 @@ private fun PlayerUtilityBar(
 }
 
 @Composable
-private fun QueueSectionLabel(title: String) {
-    Text(
-        text = title,
-        style = MaterialTheme.typography.labelMedium,
-        fontWeight = FontWeight.Bold,
-        color = AccentCoral,
-        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-    )
-}
-
-@Composable
 private fun QueueItemRow(
-    index: Int,
     item: Song,
     isCurrent: Boolean,
-    isDownloaded: Boolean,
-    isDownloading: Boolean,
-    onDownload: () -> Unit,
     onJump: () -> Unit,
-    onRemove: () -> Unit,
     onOpenActions: () -> Unit,
     onOpenArtist: () -> Unit,
     dragHandleModifier: Modifier? = null,
@@ -1158,11 +1581,6 @@ private fun QueueItemRow(
                     .clickable(onClick = onOpenArtist)
             )
         }
-        SongDownloadAction(
-            isDownloaded = isDownloaded,
-            isDownloading = isDownloading,
-            onDownload = onDownload
-        )
         if (dragHandleModifier != null) {
             Box(
                 modifier = dragHandleModifier
@@ -1181,10 +1599,83 @@ private fun QueueItemRow(
         IconButton(onClick = onOpenActions, modifier = Modifier.size(36.dp)) {
             Icon(Icons.Default.MoreVert, contentDescription = "Opsi lagu", tint = TextSecondary)
         }
-        if (!isCurrent && index >= 0) {
-            IconButton(onClick = onRemove, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.Default.Close, contentDescription = "Hapus", tint = TextSecondary)
-            }
+    }
+}
+
+@Composable
+private fun PlayerMenuSheetItem(
+    label: String,
+    iconRes: Int? = null,
+    iconVector: ImageVector? = null,
+    tint: Color = Color.White,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (iconRes != null) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(22.dp)
+            )
+        } else if (iconVector != null) {
+            Icon(
+                imageVector = iconVector,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+        Spacer(Modifier.width(16.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            color = tint,
+            fontWeight = FontWeight.Medium
+        )
+    }
+}
+
+private fun shareSong(context: Context, song: Song) {
+    val shareText = when {
+        song.isLocalFile -> "${song.title} — ${song.artist}"
+        !song.sourceTrackId.isNullOrBlank() ->
+            "${song.title} — ${song.artist}\nhttps://open.spotify.com/track/${song.sourceTrackId}"
+        else ->
+            "${song.title} — ${song.artist}\nhttps://music.youtube.com/watch?v=${song.videoId}"
+    }
+    val localUri = song.resolvedLocalUri()?.let { runCatching { Uri.parse(it) }.getOrNull() }
+    val baseIntent = if (localUri != null && song.isLocalFile) {
+        Intent(Intent.ACTION_SEND).apply {
+            type = "audio/*"
+            putExtra(Intent.EXTRA_STREAM, localUri)
+            putExtra(Intent.EXTRA_TEXT, shareText)
+            putExtra(Intent.EXTRA_SUBJECT, song.title)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    } else {
+        Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, shareText)
+            putExtra(Intent.EXTRA_SUBJECT, song.title)
+        }
+    }
+    val fallbackTextIntent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_TEXT, shareText)
+        putExtra(Intent.EXTRA_SUBJECT, song.title)
+    }
+    runCatching {
+        context.startActivity(Intent.createChooser(baseIntent, "Bagikan Lagu"))
+    }.onFailure {
+        runCatching {
+            context.startActivity(Intent.createChooser(fallbackTextIntent, "Bagikan Lagu"))
         }
     }
 }
@@ -1221,6 +1712,77 @@ private fun AudioQualityDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text("Tutup") }
+        }
+    )
+}
+
+@Composable
+private fun SaveQueueToPlaylistDialog(
+    queueSongs: List<Song>,
+    onDismiss: () -> Unit,
+    onConfirm: (name: String, songsToSave: List<Song>) -> Unit
+) {
+    val uniqueQueue = remember(queueSongs) {
+        queueSongs.filter { it.videoId.isNotBlank() }.distinctBy { it.videoId }
+    }
+    val manualSongs = remember(uniqueQueue) { uniqueQueue.filter { !it.isAutoRadio } }
+    val autoRadioCount = remember(uniqueQueue) { uniqueQueue.count { it.isAutoRadio } }
+
+    var name by remember { mutableStateOf("") }
+    var includeAutoRadio by remember { mutableStateOf(true) }
+    val songsToSave = if (includeAutoRadio || manualSongs.isEmpty()) uniqueQueue else manualSongs
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Simpan Antrean ke Playlist Baru") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "${songsToSave.size} lagu dari daftar putar saat ini akan disimpan.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Nama playlist") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (autoRadioCount > 0 && manualSongs.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { includeAutoRadio = !includeAutoRadio }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = includeAutoRadio,
+                            onCheckedChange = { includeAutoRadio = it },
+                            colors = CheckboxDefaults.colors(checkedColor = AccentCoral)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Sertakan lagu Putar Otomatis ($autoRadioCount)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = name.isNotBlank() && songsToSave.isNotEmpty(),
+                onClick = { onConfirm(name.trim(), songsToSave) }
+            ) {
+                Text("Simpan")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Batal") }
         }
     )
 }

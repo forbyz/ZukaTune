@@ -45,12 +45,27 @@ data class Song(
     val contentCategory: ContentCategory = ContentCategory.OFFICIAL_TRACK,
     val counterpartVideoId: String? = null,
     val isPriorityNext: Boolean = false,
-    val queueEntryId: String = ""
+    val queueEntryId: String = "",
+    val localUri: String? = null,
+    val sourceTrackId: String? = null
 ) {
+    val isLocalFile: Boolean
+        get() = !localUri.isNullOrBlank() || videoId.startsWith(LOCAL_VIDEO_ID_PREFIX)
+
+    fun resolvedLocalUri(): String? {
+        localUri?.takeIf { it.isNotBlank() }?.let { return it }
+        if (!videoId.startsWith(LOCAL_VIDEO_ID_PREFIX)) return null
+        val mediaId = videoId.removePrefix(LOCAL_VIDEO_ID_PREFIX).toLongOrNull() ?: return null
+        return "content://media/external/audio/media/$mediaId"
+    }
+
     fun thumbnailForSize(px: Int): String {
         val normalized = normalizeThumbnailUrl(thumbnailUrl)
+        if (normalized.startsWith("content://") || normalized.startsWith("file://")) {
+            return normalized
+        }
         if (normalized.isEmpty()) {
-            if (videoId.isBlank()) return ""
+            if (isLocalFile || videoId.isBlank()) return ""
             return if (px <= 240) {
                 "https://i.ytimg.com/vi/$videoId/mqdefault.jpg"
             } else {
@@ -63,6 +78,14 @@ data class Song(
     fun thumbnailFallbackUrls(px: Int = 512): List<String> {
         val urls = LinkedHashSet<String>()
         val normalized = normalizeThumbnailUrl(thumbnailUrl)
+        if (normalized.startsWith("content://") || normalized.startsWith("file://")) {
+            urls.add(normalized)
+            return urls.toList()
+        }
+        if (isLocalFile) {
+            if (normalized.isNotEmpty()) urls.add(normalized)
+            return urls.toList()
+        }
         if (normalized.isNotEmpty()) {
             urls.add(normalized.replace(THUMB_SIZE_REGEX, "=w$px-h$px-l90-rj"))
         }
@@ -94,6 +117,7 @@ data class Song(
     }
 
     companion object {
+        const val LOCAL_VIDEO_ID_PREFIX = "local_"
         private val THUMB_SIZE_REGEX = Regex("=(?:w\\d+-h\\d+|s\\d+)[^\\s\"']*")
         private val HTTP_PREFIX_REGEX = Regex("^http://", RegexOption.IGNORE_CASE)
         private val ARTIST_SPLIT_REGEX = Regex(
@@ -164,6 +188,41 @@ data class UnifiedSearchResult(
 ) {
     val isEmpty: Boolean
         get() = artists.isEmpty() && songs.isEmpty() && albums.isEmpty() && singlesAndEps.isEmpty()
+}
+
+data class SearchQuerySuggestion(
+    val query: String,
+    val isHistory: Boolean = false,
+    val isLocalHistory: Boolean = false
+)
+
+sealed interface SearchSuggestionEntity {
+    val popularityCount: Long
+
+    data class Artist(
+        val artist: ArtistSummary,
+        override val popularityCount: Long = 0L
+    ) : SearchSuggestionEntity
+
+    data class Track(
+        val song: Song,
+        val popularityText: String = "",
+        override val popularityCount: Long = 0L
+    ) : SearchSuggestionEntity
+
+    data class Album(
+        val album: ArtistAlbum,
+        override val popularityCount: Long = 0L
+    ) : SearchSuggestionEntity
+}
+
+data class SearchSuggestionsResult(
+    val query: String = "",
+    val queries: List<SearchQuerySuggestion> = emptyList(),
+    val entities: List<SearchSuggestionEntity> = emptyList()
+) {
+    val isEmpty: Boolean
+        get() = queries.isEmpty() && entities.isEmpty()
 }
 
 data class ArtistPage(
@@ -359,13 +418,35 @@ data class CommunityPlaylistItem(
     )
 }
 
+enum class HomeShelfLayout {
+    SONG_COLUMNS,
+    CAROUSEL_CARDS,
+    COMMUNITY_CARDS
+}
+
+sealed interface HomeShelfItem {
+    data class SongItem(val song: Song) : HomeShelfItem
+    data class AlbumItem(val album: ArtistAlbum) : HomeShelfItem
+    data class PlaylistItem(val playlist: CommunityPlaylistItem) : HomeShelfItem
+    data class ArtistItem(val artist: ArtistSummary) : HomeShelfItem
+}
+
+data class HomeShelf(
+    val id: String,
+    val title: String,
+    val layout: HomeShelfLayout,
+    val items: List<HomeShelfItem>
+)
+
 data class HomeFeedData(
     val quickPicks: List<Song> = emptyList(),
     val todayRecommendations: List<Song> = emptyList(),
     val artists: List<ArtistSummary> = emptyList(),
     val albums: List<ArtistAlbum> = emptyList(),
     val eps: List<ArtistAlbum> = emptyList(),
-    val communityPlaylists: List<CommunityPlaylistItem> = emptyList()
+    val communityPlaylists: List<CommunityPlaylistItem> = emptyList(),
+    val shelves: List<HomeShelf> = emptyList(),
+    val continuationToken: String? = null
 )
 
 enum class AccountSource(val label: String) {
@@ -380,6 +461,13 @@ enum class FavoriteCategoryTab(val label: String) {
     ALBUMS("Album"),
     PLAYLISTS("Playlist")
 }
+
+data class DeviceAudioFolder(
+    val id: String,
+    val name: String,
+    val relativePath: String,
+    val songs: List<Song>
+)
 
 data class PlaybackTrackingUrls(
     val videostatsPlaybackUrl: String,

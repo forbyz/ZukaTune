@@ -484,4 +484,45 @@ class RadioQueueEngineTest {
         assertFalse("Garupa clip must be filtered from Autoplay", picked.any { it.videoId == "clip_garupa" })
         assertEquals("ag_official", picked.firstOrNull()?.videoId)
     }
+
+    @Test
+    fun `preserves YT Music RDAMVM native rank order instead of letting lower-ranked hardcoded artists jump ahead`() {
+        val seed = song("nina0", "Nina", ".Feast", 278)
+        val candidates = listOf(
+            RadioCandidate(song("r0", "Disarankan di Bandung", "Dongker & Jason Ranti", 153), CandidateSource.SEED_RADIO_INITIAL, 0),
+            RadioCandidate(song("r1", "Kita Lewati Berdua", "OVERNIGHT", 240), CandidateSource.SEED_RADIO_INITIAL, 1),
+            RadioCandidate(song("r2", "Sesi Potret", "enau", 243), CandidateSource.SEED_RADIO_INITIAL, 2),
+            RadioCandidate(song("r14", "Kangen", "Dewa 19", 304), CandidateSource.SEED_RADIO_INITIAL, 14)
+        )
+
+        val picked = RadioQueueEngine.selectNextBatchFromCandidates(
+            seedSong = seed,
+            lastTrack = seed,
+            candidates = candidates,
+            existingQueue = listOf(seed),
+            maxCount = 4
+        )
+
+        assertEquals(listOf("r0", "r1", "r2", "r14"), picked.map { it.videoId })
+    }
+
+    @Test
+    fun `does not falsely hard-reject classic funk, DJ pop, or English names with Indonesian homographs`() {
+        val seed = song("p0", "Blinding Lights", "The Weeknd", 200)
+        val candidates = listOf(
+            RadioCandidate(song("p1", "Uptown Funk", "Mark Ronson & Bruno Mars", 270), CandidateSource.SEED_RADIO_INITIAL, 0),
+            RadioCandidate(song("p2", "Middle", "DJ Snake", 220), CandidateSource.SEED_RADIO_INITIAL, 1),
+            RadioCandidate(song("p3", "Reelin' in the Years", "Steely Dan", 277), CandidateSource.SEED_RADIO_INITIAL, 2)
+        )
+
+        val picked = RadioQueueEngine.selectNextBatchFromCandidates(
+            seedSong = seed,
+            lastTrack = seed,
+            candidates = candidates,
+            existingQueue = listOf(seed),
+            maxCount = 5
+        )
+
+        assertEquals(listOf("p1", "p2", "p3"), picked.map { it.videoId })
+    }
 }

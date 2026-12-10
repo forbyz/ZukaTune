@@ -17,6 +17,7 @@ import android.provider.MediaStore
 import android.text.TextPaint
 import android.text.TextUtils
 import androidx.core.content.FileProvider
+import com.zukatune.app.BuildConfig
 import com.zukatune.app.model.RecapSnapshot
 import java.io.File
 import java.util.UUID
@@ -201,7 +202,7 @@ object RecapShareExporter {
             }
         }
 
-        canvas.drawText("Dibuat dengan ZukaTune v3.0", 80f, 1830f, labelPaint)
+        canvas.drawText("Dibuat dengan ZukaTune v${BuildConfig.VERSION_NAME}", 80f, 1830f, labelPaint)
         return bitmap
     }
 }

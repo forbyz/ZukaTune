@@ -3,6 +3,7 @@ package com.zukatune.app
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.StatFs
 import android.util.Log
 import android.util.LruCache
 import androidx.annotation.OptIn
@@ -36,9 +37,13 @@ import com.zukatune.app.data.spotify.SpotifyAuthClient
 import com.zukatune.app.data.spotify.SpotifyHashStore
 import com.zukatune.app.data.spotify.SpotifyTrackMatcher
 import com.zukatune.app.data.stream.StreamResolver
+import com.zukatune.app.model.AdaptiveCachePolicy
 import com.zukatune.app.model.AudioQuality
+import com.zukatune.app.model.CacheRetentionPolicy
 import com.zukatune.app.model.QueueMode
 import com.zukatune.app.model.Song
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import com.zukatune.app.playback.CoilBitmapLoader
 import com.zukatune.app.playback.OfficialAudioResolver
 import com.zukatune.app.playback.PlayerController
@@ -47,6 +52,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
+import com.zukatune.app.ui.theme.AccentColorMode
+import com.zukatune.app.ui.theme.PlayerLayout
+import com.zukatune.app.ui.theme.PlayerStyleConfig
+import com.zukatune.app.ui.theme.ThemeConfig
+import com.zukatune.app.ui.theme.ThemePreset
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
@@ -56,14 +67,24 @@ data class QueueSession(
     val mode: QueueMode = QueueMode.NON_PLAYLIST_RADIO,
     val seedSong: Song? = null,
     val albumPlaylistId: String? = null,
+    val sourcePlaylistId: String? = null,
     val sourceArtistName: String? = null,
-    val sourceArtistBrowseId: String? = null
+    val sourceArtistBrowseId: String? = null,
+    val hasPendingExternalTracks: Boolean = false,
+    val forceRadio: Boolean = false
 )
 
 data class QueueRemoval(
     val song: Song,
     val index: Int,
     val removedAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class RecentSearchEntry(
+    val query: String,
+    val count: Int = 1,
+    val lastUsedAtMs: Long = System.currentTimeMillis()
 )
 
 interface PlaybackQueueBridge {
@@ -82,8 +103,9 @@ interface PlaybackQueueBridge {
  */
 class AppContainer(context: Context) {
 
-    private val appContext = context.applicationContext
+    val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("zukatune_prefs", Context.MODE_PRIVATE)
+    private val fullPlayPrefs = appContext.getSharedPreferences("zukatune_full_play_counts", Context.MODE_PRIVATE)
 
     private val _audioQuality = MutableStateFlow(
         AudioQuality.fromName(prefs.getString(KEY_AUDIO_QUALITY, AudioQuality.HIGH.name))
@@ -115,10 +137,24 @@ class AppContainer(context: Context) {
     )
     val preferOfficialAudio: StateFlow<Boolean> = _preferOfficialAudio.asStateFlow()
 
+    private val _avoidMusicVideos = MutableStateFlow(
+        prefs.getBoolean(KEY_AVOID_MUSIC_VIDEOS, true)
+    )
+    val avoidMusicVideos: StateFlow<Boolean> = _avoidMusicVideos.asStateFlow()
+
     private val _autoplayEnabled = MutableStateFlow(
         prefs.getBoolean(KEY_AUTOPLAY_ENABLED, true)
     )
     val autoplayEnabled: StateFlow<Boolean> = _autoplayEnabled.asStateFlow()
+
+    private val _playerStyleConfig = MutableStateFlow(loadPlayerStyleConfig())
+    val playerStyleConfig: StateFlow<PlayerStyleConfig> = _playerStyleConfig.asStateFlow()
+
+    private val _themeConfig = MutableStateFlow(loadThemeConfig())
+    val themeConfig: StateFlow<ThemeConfig> = _themeConfig.asStateFlow()
+
+    private val _recentSearches = MutableStateFlow(loadRecentSearches())
+    val recentSearches: StateFlow<List<RecentSearchEntry>> = _recentSearches.asStateFlow()
 
     @Volatile
     var playbackQueueBridge: PlaybackQueueBridge? = null
@@ -138,17 +174,41 @@ class AppContainer(context: Context) {
 
     val database: AppDatabase by lazy { AppDatabase.build(appContext) }
 
-    private val cacheEvictor = AdjustableCacheEvictor(
-        prefs.getInt(KEY_CACHE_LIMIT_MB, DEFAULT_CACHE_LIMIT_MB) * BYTES_PER_MB
-    )
+    private fun readAvailableStorageBytes(): Long = runCatching {
+        val dir = appContext.cacheDir.also { if (!it.exists()) it.mkdirs() }
+        StatFs(dir.absolutePath).availableBytes
+    }.getOrDefault(0L)
 
     private val _audioCacheLimitMb = MutableStateFlow(
-        prefs.getInt(KEY_CACHE_LIMIT_MB, DEFAULT_CACHE_LIMIT_MB)
+        AdaptiveCachePolicy.snapMb(prefs.getInt(KEY_CACHE_LIMIT_MB, DEFAULT_CACHE_LIMIT_MB))
     )
     val audioCacheLimitMb: StateFlow<Int> = _audioCacheLimitMb.asStateFlow()
 
+    private val _adaptiveCacheEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_ADAPTIVE_CACHE_ENABLED, true)
+    )
+    val adaptiveCacheEnabled: StateFlow<Boolean> = _adaptiveCacheEnabled.asStateFlow()
+
+    private val _availableStorageBytes = MutableStateFlow(readAvailableStorageBytes())
+    val availableStorageBytes: StateFlow<Long> = _availableStorageBytes.asStateFlow()
+
+    private val _effectiveAudioCacheLimitMb = MutableStateFlow(
+        AdaptiveCachePolicy.computeEffectiveLimitMb(
+            configuredMaxMb = _audioCacheLimitMb.value,
+            availableStorageBytes = _availableStorageBytes.value,
+            adaptiveEnabled = _adaptiveCacheEnabled.value
+        )
+    )
+    val effectiveAudioCacheLimitMb: StateFlow<Int> = _effectiveAudioCacheLimitMb.asStateFlow()
+
+    private val cacheEvictor = AdjustableCacheEvictor(
+        _effectiveAudioCacheLimitMb.value.toLong() * BYTES_PER_MB
+    )
+
     private val _audioCacheUsageBytes = MutableStateFlow(0L)
     val audioCacheUsageBytes: StateFlow<Long> = _audioCacheUsageBytes.asStateFlow()
+
+    fun isCachingDisabled(): Boolean = _effectiveAudioCacheLimitMb.value <= 0
 
     @OptIn(UnstableApi::class)
     val audioCache: SimpleCache by lazy {
@@ -176,31 +236,142 @@ class AppContainer(context: Context) {
         return order.map { cacheKey(videoId, it) }.firstOrNull { isFullyCached(it) }
     }
 
-    /** Lagu (yang pernah diputar) yang audionya sudah utuh di cache dan bisa diputar offline. */
+    fun getFullPlayCount(videoId: String): Int {
+        if (videoId.isBlank()) return 0
+        return fullPlayPrefs.getInt(videoId, 0)
+    }
+
+    fun incrementFullPlayCount(videoId: String): Int {
+        if (videoId.isBlank() || videoId.startsWith(Song.LOCAL_VIDEO_ID_PREFIX)) return 0
+        val next = fullPlayPrefs.getInt(videoId, 0) + 1
+        fullPlayPrefs.edit().putInt(videoId, next).apply()
+        return next
+    }
+
+    fun isManuallyDownloaded(videoId: String): Boolean {
+        if (videoId.isBlank()) return false
+        return videoId in (prefs.getStringSet(KEY_MANUAL_DOWNLOAD_IDS, emptySet()) ?: emptySet())
+    }
+
+    fun markManuallyDownloaded(videoId: String) {
+        if (videoId.isBlank() || videoId.startsWith(Song.LOCAL_VIDEO_ID_PREFIX)) return
+        val current = prefs.getStringSet(KEY_MANUAL_DOWNLOAD_IDS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        if (current.add(videoId)) {
+            prefs.edit().putStringSet(KEY_MANUAL_DOWNLOAD_IDS, current).apply()
+        }
+    }
+
+    fun unmarkManuallyDownloaded(videoId: String) {
+        if (videoId.isBlank()) return
+        val current = prefs.getStringSet(KEY_MANUAL_DOWNLOAD_IDS, emptySet())?.toMutableSet() ?: return
+        if (current.remove(videoId)) {
+            prefs.edit().putStringSet(KEY_MANUAL_DOWNLOAD_IDS, current).apply()
+        }
+    }
+
+    suspend fun isCacheRetentionEligible(videoId: String): Boolean = withContext(Dispatchers.IO) {
+        if (videoId.isBlank() || videoId.startsWith(Song.LOCAL_VIDEO_ID_PREFIX)) return@withContext false
+        val isLiked = runCatching { database.songDao().getById(videoId)?.isLiked == true }.getOrDefault(false)
+        CacheRetentionPolicy.shouldRetainInCache(
+            fullPlayCount = getFullPlayCount(videoId),
+            isLiked = isLiked,
+            isManuallyDownloaded = isManuallyDownloaded(videoId)
+        )
+    }
+
+    private fun extractVideoIdFromCacheKey(key: String): String? {
+        for (q in AudioQuality.entries.sortedByDescending { it.name.length }) {
+            val suffix = "_${q.name}"
+            if (key.endsWith(suffix) && key.length > suffix.length) {
+                return key.removeSuffix(suffix)
+            }
+        }
+        return null
+    }
+
+    @OptIn(UnstableApi::class)
+    suspend fun evictSongCacheIfNotEligible(videoId: String) {
+        if (videoId.isBlank() || videoId.startsWith(Song.LOCAL_VIDEO_ID_PREFIX)) return
+        if (!isCacheRetentionEligible(videoId)) {
+            removeSongFromCache(videoId)
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    suspend fun evictIneligibleCachedAudio(excludeVideoId: String? = null) = withContext(Dispatchers.IO) {
+        val keys = runCatching { audioCache.keys.toList() }.getOrDefault(emptyList())
+        for (key in keys) {
+            val videoId = extractVideoIdFromCacheKey(key) ?: continue
+            if (!excludeVideoId.isNullOrBlank() && videoId == excludeVideoId) continue
+            if (!isCacheRetentionEligible(videoId)) {
+                runCatching { audioCache.removeResource(key) }
+            }
+        }
+        refreshAudioCacheUsage()
+    }
+
+    /** Lagu yang memenuhi syarat retensi (>= 3x putar penuh tanpa skip / favorit / unduhan manual) yang audionya utuh di cache. */
     suspend fun loadCachedSongs(): List<Song> = withContext(Dispatchers.IO) {
+        if (isCachingDisabled()) return@withContext emptyList()
         runCatching {
             database.songDao().getAllSongs()
-                .filter { fullyCachedKeyFor(it.videoId) != null }
+                .filter {
+                    !it.videoId.startsWith(Song.LOCAL_VIDEO_ID_PREFIX) &&
+                        fullyCachedKeyFor(it.videoId) != null &&
+                        isCacheRetentionEligible(it.videoId)
+                }
                 .sortedByDescending { it.lastPlayedAt }
                 .map { it.toSong() }
         }.getOrDefault(emptyList())
     }
 
     @OptIn(UnstableApi::class)
+    private fun recomputeEffectiveCacheLimitAndApply() {
+        val avail = readAvailableStorageBytes()
+        _availableStorageBytes.value = avail
+        val effectiveMb = AdaptiveCachePolicy.computeEffectiveLimitMb(
+            configuredMaxMb = _audioCacheLimitMb.value,
+            availableStorageBytes = avail,
+            adaptiveEnabled = _adaptiveCacheEnabled.value
+        )
+        _effectiveAudioCacheLimitMb.value = effectiveMb
+        runCatching { cacheEvictor.setMaxBytes(audioCache, effectiveMb.toLong() * BYTES_PER_MB) }
+    }
+
+    @OptIn(UnstableApi::class)
     suspend fun refreshAudioCacheUsage() = withContext(Dispatchers.IO) {
+        recomputeEffectiveCacheLimitAndApply()
         _audioCacheUsageBytes.value = runCatching { audioCache.cacheSpace }.getOrDefault(0L)
     }
 
     @OptIn(UnstableApi::class)
     suspend fun setAudioCacheLimitMb(limitMb: Int) = withContext(Dispatchers.IO) {
-        _audioCacheLimitMb.value = limitMb
-        prefs.edit().putInt(KEY_CACHE_LIMIT_MB, limitMb).apply()
-        runCatching { cacheEvictor.setMaxBytes(audioCache, limitMb.toLong() * BYTES_PER_MB) }
-        refreshAudioCacheUsage()
+        val snapped = AdaptiveCachePolicy.snapMb(limitMb)
+        _audioCacheLimitMb.value = snapped
+        prefs.edit().putInt(KEY_CACHE_LIMIT_MB, snapped).apply()
+        recomputeEffectiveCacheLimitAndApply()
+        if (_effectiveAudioCacheLimitMb.value <= 0) {
+            clearAudioCache()
+        } else {
+            _audioCacheUsageBytes.value = runCatching { audioCache.cacheSpace }.getOrDefault(0L)
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    suspend fun setAdaptiveCacheEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
+        _adaptiveCacheEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_ADAPTIVE_CACHE_ENABLED, enabled).apply()
+        recomputeEffectiveCacheLimitAndApply()
+        if (_effectiveAudioCacheLimitMb.value <= 0) {
+            clearAudioCache()
+        } else {
+            _audioCacheUsageBytes.value = runCatching { audioCache.cacheSpace }.getOrDefault(0L)
+        }
     }
 
     @OptIn(UnstableApi::class)
     suspend fun clearAudioCache() = withContext(Dispatchers.IO) {
+        prefs.edit().remove(KEY_MANUAL_DOWNLOAD_IDS).apply()
         runCatching {
             audioCache.keys.toList().forEach { key ->
                 runCatching { audioCache.removeResource(key) }
@@ -356,6 +527,16 @@ class AppContainer(context: Context) {
                         updatedAtMs = System.currentTimeMillis()
                     )
                 )
+            },
+            avoidMusicVideosProvider = { _avoidMusicVideos.value },
+            searchVideos = { query -> innerTube.searchVideos(query) },
+            deleteCachedVideoId = { spotifyId -> database.spotifyTrackMapDao().delete(spotifyId) },
+            isVideoPlayable = { videoId ->
+                fullyCachedKeyFor(videoId) != null ||
+                    streamResolver.resolve(videoId, _audioQuality.value) != null
+            },
+            isVideoKnownUnplayable = { videoId ->
+                fullyCachedKeyFor(videoId) == null && streamResolver.isKnownUnplayable(videoId)
             }
         )
     }
@@ -371,6 +552,11 @@ class AppContainer(context: Context) {
             qualityProvider = { _audioQuality.value },
             isCached = { videoId -> fullyCachedKeyFor(videoId) != null },
             onSongDownloaded = { song ->
+                if (isCachingDisabled()) {
+                    removeSongFromCache(song.videoId)
+                    return@SongDownloader
+                }
+                markManuallyDownloaded(song.videoId)
                 // Simpan metadata lagu (tanpa menimpa like/riwayat) + lirik & terjemahan untuk offline.
                 runCatching {
                     if (database.songDao().getById(song.videoId) == null) {
@@ -404,19 +590,37 @@ class AppContainer(context: Context) {
         mode: QueueMode,
         seedSong: Song?,
         albumPlaylistId: String? = null,
+        sourcePlaylistId: String? = null,
         sourceArtistName: String? = null,
-        sourceArtistBrowseId: String? = null
+        sourceArtistBrowseId: String? = null,
+        hasPendingExternalTracks: Boolean = false,
+        forceRadio: Boolean = false
     ): QueueSession {
         val next = QueueSession(
             sessionId = sessionCounter.incrementAndGet(),
             mode = mode,
             seedSong = seedSong,
             albumPlaylistId = albumPlaylistId?.takeIf { it.isNotBlank() },
+            sourcePlaylistId = sourcePlaylistId?.removePrefix("VL")?.takeIf { it.isNotBlank() },
             sourceArtistName = sourceArtistName?.takeIf { it.isNotBlank() },
-            sourceArtistBrowseId = sourceArtistBrowseId?.takeIf { it.isNotBlank() }
+            sourceArtistBrowseId = sourceArtistBrowseId?.takeIf { it.isNotBlank() },
+            hasPendingExternalTracks = hasPendingExternalTracks,
+            forceRadio = forceRadio
         )
         _queueSession.value = next
         return next
+    }
+
+    fun clearForceRadio(sessionId: Long) {
+        _queueSession.update { cur ->
+            if (cur.sessionId == sessionId && cur.forceRadio) cur.copy(forceRadio = false) else cur
+        }
+    }
+
+    fun setQueueSessionPendingExternalTracks(sessionId: Long, hasPending: Boolean) {
+        _queueSession.update { cur ->
+            if (cur.sessionId == sessionId) cur.copy(hasPendingExternalTracks = hasPending) else cur
+        }
     }
 
     fun getLyricsOffsetMs(videoId: String): Long =
@@ -472,9 +676,99 @@ class AppContainer(context: Context) {
         prefs.edit().putBoolean(KEY_PREFER_OFFICIAL_AUDIO, enabled).apply()
     }
 
+    fun setAvoidMusicVideos(enabled: Boolean) {
+        _avoidMusicVideos.value = enabled
+        prefs.edit().putBoolean(KEY_AVOID_MUSIC_VIDEOS, enabled).apply()
+    }
+
     fun setAutoplayEnabled(enabled: Boolean) {
         _autoplayEnabled.value = enabled
         prefs.edit().putBoolean(KEY_AUTOPLAY_ENABLED, enabled).apply()
+    }
+
+    private fun loadPlayerStyleConfig(): PlayerStyleConfig {
+        val defaults = PlayerStyleConfig()
+        return PlayerStyleConfig(
+            layout = PlayerLayout.fromName(prefs.getString(KEY_PLAYER_LAYOUT, defaults.layout.name)),
+            dynamicBackdrop = prefs.getBoolean(KEY_PLAYER_DYNAMIC_BACKDROP, defaults.dynamicBackdrop),
+            coverScaleAnimation = prefs.getBoolean(KEY_PLAYER_COVER_SCALE_ANIM, defaults.coverScaleAnimation),
+            showVolumeSlider = prefs.getBoolean(KEY_PLAYER_SHOW_VOLUME_SLIDER, defaults.showVolumeSlider),
+            showRemainingTime = prefs.getBoolean(KEY_PLAYER_SHOW_REMAINING_TIME, defaults.showRemainingTime),
+            showQualityBadge = prefs.getBoolean(KEY_PLAYER_SHOW_QUALITY_BADGE, defaults.showQualityBadge),
+            swipeToDismiss = prefs.getBoolean(KEY_PLAYER_SWIPE_TO_DISMISS, defaults.swipeToDismiss),
+            showInlineLyrics = prefs.getBoolean(KEY_PLAYER_SHOW_INLINE_LYRICS, defaults.showInlineLyrics)
+        )
+    }
+
+    fun updatePlayerStyleConfig(transform: (PlayerStyleConfig) -> PlayerStyleConfig) {
+        val updated = _playerStyleConfig.updateAndGet(transform)
+        prefs.edit()
+            .putString(KEY_PLAYER_LAYOUT, updated.layout.name)
+            .putBoolean(KEY_PLAYER_DYNAMIC_BACKDROP, updated.dynamicBackdrop)
+            .putBoolean(KEY_PLAYER_COVER_SCALE_ANIM, updated.coverScaleAnimation)
+            .putBoolean(KEY_PLAYER_SHOW_VOLUME_SLIDER, updated.showVolumeSlider)
+            .putBoolean(KEY_PLAYER_SHOW_REMAINING_TIME, updated.showRemainingTime)
+            .putBoolean(KEY_PLAYER_SHOW_QUALITY_BADGE, updated.showQualityBadge)
+            .putBoolean(KEY_PLAYER_SWIPE_TO_DISMISS, updated.swipeToDismiss)
+            .putBoolean(KEY_PLAYER_SHOW_INLINE_LYRICS, updated.showInlineLyrics)
+            .apply()
+    }
+
+    private fun loadThemeConfig(): ThemeConfig {
+        val preset = ThemePreset.fromName(prefs.getString(KEY_THEME_PRESET, ThemePreset.FULL_ANIMATION_BLUR.name))
+        val accentMode = AccentColorMode.fromName(prefs.getString(KEY_THEME_ACCENT_MODE, AccentColorMode.CORAL.name))
+        val defaults = preset.defaultConfig(accentMode)
+        return ThemeConfig(
+            preset = preset,
+            accentMode = accentMode,
+            trueOledBlack = prefs.getBoolean(KEY_THEME_TRUE_OLED, defaults.trueOledBlack),
+            enableBlur = prefs.getBoolean(KEY_THEME_ENABLE_BLUR, defaults.enableBlur),
+            enableAnimations = prefs.getBoolean(KEY_THEME_ENABLE_ANIMATIONS, defaults.enableAnimations),
+            compactLists = prefs.getBoolean(KEY_THEME_COMPACT_LISTS, defaults.compactLists)
+        )
+    }
+
+    private fun persistThemeConfig(config: ThemeConfig) {
+        prefs.edit()
+            .putString(KEY_THEME_PRESET, config.preset.name)
+            .putString(KEY_THEME_ACCENT_MODE, config.accentMode.name)
+            .putBoolean(KEY_THEME_TRUE_OLED, config.trueOledBlack)
+            .putBoolean(KEY_THEME_ENABLE_BLUR, config.enableBlur)
+            .putBoolean(KEY_THEME_ENABLE_ANIMATIONS, config.enableAnimations)
+            .putBoolean(KEY_THEME_COMPACT_LISTS, config.compactLists)
+            .apply()
+    }
+
+    fun selectThemePreset(preset: ThemePreset) {
+        val updated = preset.defaultConfig(accentMode = _themeConfig.value.accentMode)
+        _themeConfig.value = updated
+        persistThemeConfig(updated)
+    }
+
+    fun updateThemeConfig(transform: (ThemeConfig) -> ThemeConfig) {
+        val updated = _themeConfig.updateAndGet(transform)
+        persistThemeConfig(updated)
+    }
+
+    fun getSyncedYtmPlaylistId(localPlaylistId: Long): String? =
+        prefs.getString("sync_ytm_pl_$localPlaylistId", null)?.takeIf { it.isNotBlank() }
+
+    fun setSyncedYtmPlaylistId(localPlaylistId: Long, remoteId: String) {
+        prefs.edit().putString("sync_ytm_pl_$localPlaylistId", remoteId.trim()).apply()
+    }
+
+    fun getSyncedSpotifyPlaylistId(localPlaylistId: Long): String? =
+        prefs.getString("sync_sp_pl_$localPlaylistId", null)?.takeIf { it.isNotBlank() }
+
+    fun setSyncedSpotifyPlaylistId(localPlaylistId: Long, remoteId: String) {
+        prefs.edit().putString("sync_sp_pl_$localPlaylistId", remoteId.trim()).apply()
+    }
+
+    fun clearSyncedPlaylistLinks(localPlaylistId: Long) {
+        prefs.edit()
+            .remove("sync_ytm_pl_$localPlaylistId")
+            .remove("sync_sp_pl_$localPlaylistId")
+            .apply()
     }
 
     fun markAuthSessionExpired() {
@@ -487,6 +781,50 @@ class AppContainer(context: Context) {
         _authSessionExpired.value = false
     }
 
+    private fun loadRecentSearches(): List<RecentSearchEntry> {
+        val raw = prefs.getString(KEY_RECENT_SEARCHES, null) ?: return emptyList()
+        return runCatching {
+            NetworkClient.json.decodeFromString<List<RecentSearchEntry>>(raw)
+                .filter { it.query.isNotBlank() }
+                .take(MAX_RECENT_SEARCHES)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveRecentSearches(entries: List<RecentSearchEntry>) {
+        val encoded = runCatching { NetworkClient.json.encodeToString(entries) }.getOrNull() ?: return
+        prefs.edit().putString(KEY_RECENT_SEARCHES, encoded).apply()
+    }
+
+    fun recordRecentSearch(rawQuery: String) {
+        val clean = rawQuery.trim()
+        if (clean.length < 2) return
+        val now = System.currentTimeMillis()
+        val current = _recentSearches.value.toMutableList()
+        val existingIdx = current.indexOfFirst { it.query.equals(clean, ignoreCase = true) }
+        val updatedEntry = if (existingIdx >= 0) {
+            val existing = current.removeAt(existingIdx)
+            existing.copy(query = clean, count = existing.count + 1, lastUsedAtMs = now)
+        } else {
+            RecentSearchEntry(query = clean, count = 1, lastUsedAtMs = now)
+        }
+        current.add(0, updatedEntry)
+        val trimmed = current
+            .sortedByDescending { it.lastUsedAtMs }
+            .take(MAX_RECENT_SEARCHES)
+        _recentSearches.value = trimmed
+        saveRecentSearches(trimmed)
+    }
+
+    fun removeRecentSearch(rawQuery: String) {
+        val clean = rawQuery.trim()
+        if (clean.isEmpty()) return
+        val updated = _recentSearches.value.filterNot { it.query.equals(clean, ignoreCase = true) }
+        if (updated.size != _recentSearches.value.size) {
+            _recentSearches.value = updated
+            saveRecentSearches(updated)
+        }
+    }
+
     companion object {
         private const val KEY_AUDIO_QUALITY = "audio_quality"
         private const val KEY_NOTIFICATION_LYRICS = "notification_lyrics_enabled"
@@ -494,10 +832,29 @@ class AppContainer(context: Context) {
         private const val KEY_ARTIST_INCLUDE_MV = "artist_include_mv"
         private const val KEY_ARTIST_INCLUDE_LIVE = "artist_include_live"
         private const val KEY_PREFER_OFFICIAL_AUDIO = "prefer_official_audio"
+        private const val KEY_AVOID_MUSIC_VIDEOS = "avoid_music_videos"
         private const val KEY_AUTOPLAY_ENABLED = "autoplay_enabled"
+        private const val KEY_PLAYER_LAYOUT = "player_layout"
+        private const val KEY_PLAYER_DYNAMIC_BACKDROP = "player_dynamic_backdrop"
+        private const val KEY_PLAYER_COVER_SCALE_ANIM = "player_cover_scale_anim"
+        private const val KEY_PLAYER_SHOW_VOLUME_SLIDER = "player_show_volume_slider"
+        private const val KEY_PLAYER_SHOW_REMAINING_TIME = "player_show_remaining_time"
+        private const val KEY_PLAYER_SHOW_QUALITY_BADGE = "player_show_quality_badge"
+        private const val KEY_PLAYER_SWIPE_TO_DISMISS = "player_swipe_to_dismiss"
+        private const val KEY_PLAYER_SHOW_INLINE_LYRICS = "player_show_inline_lyrics"
+        private const val KEY_THEME_PRESET = "theme_preset"
+        private const val KEY_THEME_ACCENT_MODE = "theme_accent_mode"
+        private const val KEY_THEME_TRUE_OLED = "theme_true_oled"
+        private const val KEY_THEME_ENABLE_BLUR = "theme_enable_blur"
+        private const val KEY_THEME_ENABLE_ANIMATIONS = "theme_enable_animations"
+        private const val KEY_THEME_COMPACT_LISTS = "theme_compact_lists"
         private const val KEY_CACHE_LIMIT_MB = "audio_cache_limit_mb"
+        private const val KEY_ADAPTIVE_CACHE_ENABLED = "adaptive_cache_enabled"
+        private const val KEY_MANUAL_DOWNLOAD_IDS = "manual_download_ids"
+        private const val KEY_RECENT_SEARCHES = "recent_search_queries_v1"
+        private const val MAX_RECENT_SEARCHES = 30
         const val DEFAULT_CACHE_LIMIT_MB = 500
-        val CACHE_LIMIT_OPTIONS_MB = listOf(100, 250, 500, 1024, 2048, 5120)
+        val CACHE_LIMIT_OPTIONS_MB = listOf(0, 250, 500, 1000, 2000)
         private const val BYTES_PER_MB = 1024L * 1024L
         const val MAX_LYRICS_OFFSET_MS = 10_000L
     }

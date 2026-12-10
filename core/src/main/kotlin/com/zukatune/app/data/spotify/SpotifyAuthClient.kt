@@ -49,13 +49,45 @@ class SpotifyAuthClient(
 
     private val nuanceMutex = Mutex()
     private val tokenMutex = Mutex()
+    private val spTMutex = Mutex()
     private var cachedNuance: CachedNuance? = null
     private var cachedSpDc: String? = null
     private var cachedToken: SpotifyToken? = null
+    @Volatile
+    private var cachedSpT: String? = null
 
     fun invalidateToken() {
         cachedToken = null
         cachedSpDc = null
+        cachedSpT = null
+    }
+
+    suspend fun getOrFetchSpT(spDc: String, spKey: String = ""): String {
+        cachedSpT?.takeIf { it.isNotBlank() }?.let { return it }
+        return spTMutex.withLock {
+            cachedSpT?.takeIf { it.isNotBlank() }?.let { return@withLock it }
+            val fetched = withContext(Dispatchers.IO) {
+                runCatching {
+                    val cookieHeader = buildCookieHeader(spDc = spDc, spKey = spKey)
+                    val req = Request.Builder()
+                        .url(OPEN_SPOTIFY_URL)
+                        .get()
+                        .header("User-Agent", DESKTOP_UA)
+                        .header("Accept", "text/html,application/xhtml+xml")
+                        .apply {
+                            if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
+                        }
+                        .build()
+                    httpClient.newCall(req).awaitResponse().use { resp ->
+                        extractCookieValue(resp.headers("Set-Cookie"), "sp_t")
+                    }
+                }.getOrNull().orEmpty()
+            }
+            if (fetched.isNotBlank()) {
+                cachedSpT = fetched
+            }
+            fetched
+        }
     }
 
     suspend fun getValidAccessToken(
@@ -115,7 +147,10 @@ class SpotifyAuthClient(
                 .header("Referer", "https://open.spotify.com/")
                 .build()
 
-            val (code, body) = executeTextRequest(req)
+            val (code, body, setCookies) = executeTextRequestWithCookies(req)
+            extractCookieValue(setCookies, "sp_t")?.takeIf { it.isNotBlank() }?.let {
+                cachedSpT = it
+            }
             if (code == 401 || code == 403) {
                 throw SpotifyAuthException(code, "Sesi Spotify tidak valid atau kedaluwarsa ($code)")
             }
@@ -189,8 +224,26 @@ class SpotifyAuthClient(
         }
     }
 
+    private suspend fun executeTextRequestWithCookies(request: Request): Triple<Int, String, List<String>> {
+        val resp = httpClient.newCall(request).awaitResponse()
+        return resp.use { r ->
+            Triple(r.code, r.body?.string().orEmpty(), r.headers("Set-Cookie"))
+        }
+    }
+
+    private fun buildCookieHeader(spDc: String, spKey: String): String = buildString {
+        val cleanDc = spDc.trim()
+        if (cleanDc.isNotEmpty()) append("sp_dc=").append(cleanDc)
+        val cleanKey = spKey.trim()
+        if (cleanKey.isNotEmpty()) {
+            if (isNotEmpty()) append("; ")
+            append("sp_key=").append(cleanKey)
+        }
+    }
+
     companion object {
         const val LOGIN_URL = "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F"
+        private const val OPEN_SPOTIFY_URL = "https://open.spotify.com/"
         private const val TOKEN_ENDPOINT = "https://open.spotify.com/api/token"
         private const val SERVER_TIME_ENDPOINT = "https://open.spotify.com/api/server-time"
         private const val NUANCE_GIST_URL =
@@ -199,6 +252,18 @@ class SpotifyAuthClient(
         private const val BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+
+        fun extractCookieValue(setCookieHeaders: List<String>, cookieName: String): String? {
+            val prefix = "$cookieName="
+            for (header in setCookieHeaders) {
+                val firstPair = header.substringBefore(';').trim()
+                if (firstPair.startsWith(prefix, ignoreCase = false)) {
+                    val value = firstPair.substring(prefix.length).trim()
+                    if (value.isNotEmpty()) return value
+                }
+            }
+            return null
+        }
 
         fun isValidBase32(secret: String): Boolean =
             secret.isNotBlank() && secret.all { ch -> ch == '=' || ch.uppercaseChar() in BASE32_ALPHABET }

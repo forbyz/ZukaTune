@@ -33,31 +33,66 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.logging.Level
 import java.util.logging.Logger
 
+class UnplayableStreamException(
+    val videoId: String,
+    message: String
+) : IOException(message)
+
 /**
  * High-speed, zero-WebView YouTube audio stream resolver.
  *
  * Resolution chain:
  *   1. In-memory LruCache (64 entries, validates `expire` with 60s safety margin)
- *   2. Direct InnerTube `ANDROID_VR`
- *   3. Direct InnerTube `IOS`
- *   4. Direct InnerTube `TVHTML5_SIMPLY_EMBEDDED_PLAYER`
+ *   2. Direct InnerTube `VISIONOS`
+ *   3. Direct InnerTube `ANDROID_VR`
+ *   4. Direct InnerTube `IOS`
  *   5. Lazy NewPipeExtractor fallback (ONLY initialized if direct clients fail or require JS decipher)
  */
 class StreamResolver(
     private val innerTube: InnerTubeClient,
     private val httpClient: OkHttpClient = NetworkClient.okHttpClient
 ) {
+    private sealed interface DirectClientOutcome {
+        data class Success(val stream: ResolvedStream) : DirectClientOutcome
+        data class DefinitiveUnplayable(val reason: String) : DirectClientOutcome
+        data object RetryableFailure : DirectClientOutcome
+    }
+
     private val cacheLock = Any()
     private val cache = object : LinkedHashMap<String, ResolvedStream>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ResolvedStream>?): Boolean =
             size > 64
     }
+    private val unplayableVideos = ConcurrentHashMap<String, Long>()
     private val inFlight = ConcurrentHashMap<String, Deferred<ResolvedStream?>>()
     private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     private var newPipeInitialized = false
     private val newPipeLock = Any()
+
+    fun isKnownUnplayable(videoId: String): Boolean {
+        if (videoId.isBlank()) return false
+        val markedAt = unplayableVideos[videoId] ?: return false
+        if (System.currentTimeMillis() - markedAt > UNPLAYABLE_TTL_MS) {
+            unplayableVideos.remove(videoId, markedAt)
+            return false
+        }
+        return true
+    }
+
+    fun markUnplayable(videoId: String) {
+        if (videoId.isBlank()) return
+        val now = System.currentTimeMillis()
+        if (unplayableVideos.size >= MAX_UNPLAYABLE_ENTRIES) {
+            unplayableVideos.entries.removeIf { (_, ts) -> now - ts > UNPLAYABLE_TTL_MS }
+            while (unplayableVideos.size >= MAX_UNPLAYABLE_ENTRIES) {
+                val oldestKey = unplayableVideos.minByOrNull { it.value }?.key ?: break
+                unplayableVideos.remove(oldestKey)
+            }
+        }
+        unplayableVideos[videoId] = now
+    }
 
     fun getCached(videoId: String, quality: AudioQuality): ResolvedStream? {
         val key = cacheKey(videoId, quality)
@@ -70,6 +105,7 @@ class StreamResolver(
     }
 
     fun invalidate(videoId: String) {
+        unplayableVideos.remove(videoId)
         synchronized(cacheLock) {
             AudioQuality.entries.forEach { q ->
                 cache.remove(cacheKey(videoId, q))
@@ -92,6 +128,7 @@ class StreamResolver(
     ): ResolvedStream? {
         if (excludeClients.isEmpty()) {
             getCached(videoId, quality)?.let { return it }
+            if (isKnownUnplayable(videoId)) return null
         }
 
         val key = if (excludeClients.isEmpty()) {
@@ -141,13 +178,21 @@ class StreamResolver(
         val directClients = listOf(
             InnerTubeClient.CLIENT_VISIONOS,
             InnerTubeClient.CLIENT_ANDROID_VR,
-            InnerTubeClient.CLIENT_IOS,
-            InnerTubeClient.CLIENT_TV_EMBEDDED
+            InnerTubeClient.CLIENT_IOS
         ).filterNot { it.id in excludeClients }
 
+        var definitiveUnplayableCount = 0
         for (profile in directClients) {
-            val stream = tryDirectClient(videoId, profile, quality)
-            if (stream != null) return stream
+            when (val outcome = tryDirectClient(videoId, profile, quality)) {
+                is DirectClientOutcome.Success -> return outcome.stream
+                is DirectClientOutcome.DefinitiveUnplayable -> definitiveUnplayableCount++
+                DirectClientOutcome.RetryableFailure -> Unit
+            }
+        }
+
+        if (definitiveUnplayableCount >= 2) {
+            markUnplayable(videoId)
+            return null
         }
 
         // Lazy fallback to NewPipeExtractor only when all direct clients fail or return ciphered streams
@@ -159,18 +204,26 @@ class StreamResolver(
         videoId: String,
         profile: PlayerClientProfile,
         quality: AudioQuality
-    ): ResolvedStream? {
-        val response = innerTube.fetchPlayerResponse(videoId, profile) ?: return null
-        val status = (response["playabilityStatus"] as? JsonObject)
+    ): DirectClientOutcome {
+        val response = innerTube.fetchPlayerResponse(videoId, profile) ?: return DirectClientOutcome.RetryableFailure
+        val playabilityObj = response["playabilityStatus"] as? JsonObject
+        val status = playabilityObj
             ?.get("status")
+            ?.let { (it as? JsonPrimitive)?.contentOrNull }
+        val reason = playabilityObj
+            ?.get("reason")
             ?.let { (it as? JsonPrimitive)?.contentOrNull }
 
         if (status != "OK") {
-            return null
+            return if (isDefinitiveUnplayable(status, reason)) {
+                DirectClientOutcome.DefinitiveUnplayable(reason.orEmpty())
+            } else {
+                DirectClientOutcome.RetryableFailure
+            }
         }
 
-        val streamingData = response["streamingData"] as? JsonObject ?: return null
-        val adaptiveFormats = streamingData["adaptiveFormats"] as? JsonArray ?: return null
+        val streamingData = response["streamingData"] as? JsonObject ?: return DirectClientOutcome.RetryableFailure
+        val adaptiveFormats = streamingData["adaptiveFormats"] as? JsonArray ?: return DirectClientOutcome.RetryableFailure
 
         val candidates = mutableListOf<AudioCandidate>()
         for (el in adaptiveFormats) {
@@ -197,16 +250,18 @@ class StreamResolver(
             )
         }
 
-        val chosen = pickBestAudioFormat(candidates, quality) ?: return null
-        return ResolvedStream(
-            videoId = videoId,
-            url = chosen.url,
-            mimeType = chosen.mimeType,
-            bitrate = chosen.bitrate,
-            contentLength = chosen.contentLength,
-            expiresAtEpochSec = extractExpireParam(chosen.url),
-            userAgent = profile.userAgent,
-            sourceClient = profile.id
+        val chosen = pickBestAudioFormat(candidates, quality) ?: return DirectClientOutcome.RetryableFailure
+        return DirectClientOutcome.Success(
+            ResolvedStream(
+                videoId = videoId,
+                url = chosen.url,
+                mimeType = chosen.mimeType,
+                bitrate = chosen.bitrate,
+                contentLength = chosen.contentLength,
+                expiresAtEpochSec = extractExpireParam(chosen.url),
+                userAgent = profile.userAgent,
+                sourceClient = profile.id
+            )
         )
     }
 
@@ -243,6 +298,9 @@ class StreamResolver(
                 sourceClient = "NEWPIPE_LAZY"
             )
         } catch (t: Throwable) {
+            if (isDefinitiveUnplayable("UNPLAYABLE", t.message)) {
+                markUnplayable(videoId)
+            }
             logger.warning("Lazy NewPipe fallback failed for $videoId: ${t.message}")
             null
         }
@@ -322,9 +380,32 @@ class StreamResolver(
     companion object {
         private const val TAG = "StreamResolver"
         private val logger: Logger = Logger.getLogger(TAG)
+        private const val UNPLAYABLE_TTL_MS = 10 * 60 * 1000L
+        private const val MAX_UNPLAYABLE_ENTRIES = 256
         private const val NEWPIPE_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
         private val EXPIRE_REGEX = Regex("[?&]expire=(\\d+)")
+
+        private val NON_TERMINAL_UNPLAYABLE_PHRASES = listOf(
+            "sign in", "bot", "confirm", "login", "age", "no longer supported", "rate", "too many"
+        )
+        private val DEFINITIVE_UNPLAYABLE_PHRASES = listOf(
+            "not available", "unavailable", "tidak tersedia",
+            "private", "pribadi",
+            "removed", "dihapus",
+            "blocked", "diblokir",
+            "copyright", "hak cipta",
+            "terminated", "deleted"
+        )
+
+        fun isDefinitiveUnplayable(status: String?, reason: String?): Boolean {
+            val st = status?.trim()?.uppercase()
+            if (st != "UNPLAYABLE" && st != "ERROR") return false
+            val msg = reason?.trim()?.lowercase().orEmpty()
+            if (msg.isEmpty()) return false
+            if (NON_TERMINAL_UNPLAYABLE_PHRASES.any { it in msg }) return false
+            return DEFINITIVE_UNPLAYABLE_PHRASES.any { it in msg }
+        }
 
         fun pickBestAudioFormat(
             candidates: List<AudioCandidate>,

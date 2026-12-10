@@ -611,8 +611,17 @@ interface SpotifyTrackMapDao {
     @Query("SELECT * FROM spotify_track_map WHERE spotifyTrackId = :spotifyTrackId LIMIT 1")
     suspend fun get(spotifyTrackId: String): SpotifyTrackMapEntity?
 
+    @Query("SELECT * FROM spotify_track_map WHERE videoId = :videoId LIMIT 1")
+    suspend fun getByVideoId(videoId: String): SpotifyTrackMapEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entry: SpotifyTrackMapEntity)
+
+    @Query("DELETE FROM spotify_track_map WHERE spotifyTrackId = :spotifyTrackId")
+    suspend fun delete(spotifyTrackId: String)
+
+    @Query("DELETE FROM spotify_track_map WHERE videoId = :videoId")
+    suspend fun deleteByVideoId(videoId: String)
 
     @Query("DELETE FROM spotify_track_map")
     suspend fun clearAll()

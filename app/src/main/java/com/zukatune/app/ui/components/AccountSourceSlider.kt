@@ -65,10 +65,17 @@ fun AccountSourceSlider(
     ytLoggedIn: Boolean,
     spotifyLoggedIn: Boolean,
     onSelectSource: (AccountSource) -> Unit,
+    includeLocal: Boolean = true,
+    allowGuestYtMusic: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    val slides = remember(ytLoggedIn, spotifyLoggedIn) {
-        AccountSourceHierarchy.resolveSlides(ytLoggedIn, spotifyLoggedIn)
+    val slides = remember(ytLoggedIn, spotifyLoggedIn, includeLocal, allowGuestYtMusic) {
+        AccountSourceHierarchy.resolveSlides(
+            ytLoggedIn = ytLoggedIn,
+            spotifyLoggedIn = spotifyLoggedIn,
+            includeLocal = includeLocal,
+            allowGuestYtMusic = allowGuestYtMusic
+        )
     }
 
     Row(
@@ -243,7 +250,9 @@ fun AccountCardSliderSection(
     onLogoutSpotify: () -> Unit,
     localFavCount: Int,
     localPlaylistCount: Int,
-    offlineSongCount: Int
+    offlineSongCount: Int,
+    deviceFolderCount: Int = 0,
+    deviceAudioCount: Int = 0
 ) {
     val slides: List<SourceTabSpec> = remember(ytSession?.isLoggedIn, spotifyLoggedIn) {
         AccountSourceHierarchy.resolveSlides(ytSession?.isLoggedIn == true, spotifyLoggedIn)
@@ -462,7 +471,11 @@ fun AccountCardSliderSection(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("Koleksi Perangkat (Lokal)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = Color.White)
                                     Text(
-                                        text = "$localFavCount favorit • $localPlaylistCount playlist • $offlineSongCount offline",
+                                        text = if (deviceFolderCount > 0 || deviceAudioCount > 0) {
+                                            "$deviceFolderCount folder • $deviceAudioCount lagu • $offlineSongCount cache offline"
+                                        } else {
+                                            "$localFavCount favorit • $localPlaylistCount playlist • $offlineSongCount cache"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = TextSecondary,
                                         maxLines = 1,

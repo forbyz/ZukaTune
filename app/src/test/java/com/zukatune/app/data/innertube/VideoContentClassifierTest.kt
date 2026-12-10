@@ -52,4 +52,20 @@ class VideoContentClassifierTest {
         assertEquals("atv1", cleaned[0].videoId)
         assertEquals(MusicVideoType.ATV, cleaned[0].musicVideoType)
     }
+
+    @Test
+    fun `identifies music videos YouTube UGC videos and video shelf titles while keeping official ATV tracks`() {
+        val officialAtv = Song("a1", "Night Dancer", "imase", durationSeconds = 210, musicVideoType = MusicVideoType.ATV)
+        val officialMv = Song("m1", "Night Dancer (Official Music Video)", "imase", durationSeconds = 215, musicVideoType = MusicVideoType.OMV)
+        val youtubeUgc = Song("u1", "Night Dancer Cover", "Creator", durationSeconds = 200, musicVideoType = MusicVideoType.UGC)
+
+        assertFalse(VideoContentClassifier.isMusicVideoOrYoutubeVideo(officialAtv))
+        assertTrue(VideoContentClassifier.isMusicVideoOrYoutubeVideo(officialMv))
+        assertTrue(VideoContentClassifier.isMusicVideoOrYoutubeVideo(youtubeUgc))
+
+        assertTrue(VideoContentClassifier.isVideoShelfTitle("Music videos for you"))
+        assertTrue(VideoContentClassifier.isVideoShelfTitle("Video musik"))
+        assertFalse(VideoContentClassifier.isVideoShelfTitle("Quick picks"))
+        assertFalse(VideoContentClassifier.isVideoShelfTitle("Listen again"))
+    }
 }

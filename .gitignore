@@ -24,3 +24,5 @@ keystore.properties
 !/release/SHA256SUMS-v2.3.5.txt
 !/release/ZukaTune-v3.0-*.apk
 !/release/SHA256SUMS-v3.0.txt
+!/release/ZukaTune-v4.0.1-*.apk
+!/release/SHA256SUMS-v4.0.1.txt

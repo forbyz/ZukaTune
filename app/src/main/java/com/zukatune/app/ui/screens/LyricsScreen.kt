@@ -1,5 +1,10 @@
 package com.zukatune.app.ui.screens
 
+import android.os.Build
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
@@ -13,6 +18,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -39,6 +46,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -58,8 +66,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -82,10 +93,18 @@ import com.zukatune.app.ui.components.ArtistPickerSheet
 import com.zukatune.app.ui.components.dispatchArtistNavigation
 import com.zukatune.app.ui.theme.AccentCoral
 import com.zukatune.app.ui.theme.AmoledBlack
+import com.zukatune.app.ui.theme.BlurredArtworkBackdrop
+import com.zukatune.app.ui.theme.DividerSubtle
+import com.zukatune.app.ui.theme.FloatingBarGlassBackground
+import com.zukatune.app.ui.theme.LocalThemeSpec
 import com.zukatune.app.ui.theme.SurfaceDark
 import com.zukatune.app.ui.theme.SurfaceElevated
 import com.zukatune.app.ui.theme.TextSecondary
+import com.zukatune.app.ui.theme.rememberCoverAmbientPalette
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeSource
 import java.util.Locale
+import kotlin.math.abs
 
 @Composable
 fun LyricsScreen(
@@ -101,6 +120,15 @@ fun LyricsScreen(
     val notificationLyricsEnabled by viewModel.notificationLyricsEnabled.collectAsStateWithLifecycle()
     val lyricsOffsets by viewModel.lyricsOffsets.collectAsStateWithLifecycle()
     val song = playbackState.currentSong
+    val themeSpec = LocalThemeSpec.current
+    val hazeState = remember { HazeState() }
+    val layoutDirection = LocalLayoutDirection.current
+    val showAmbientBackdrop = song != null && themeSpec.allowDynamicBackdrop &&
+        (themeSpec.enableBlur || themeSpec.isLiquidGlass)
+    val ambientPalette = rememberCoverAmbientPalette(
+        song = song,
+        enabled = showAmbientBackdrop
+    )
 
     var showManualDialog by remember { mutableStateOf(false) }
     var artistPickerCandidates by remember { mutableStateOf<List<ArtistRef>?>(null) }
@@ -155,9 +183,25 @@ fun LyricsScreen(
         )
     }
 
-    Scaffold(
-        containerColor = AmoledBlack,
-        contentWindowInsets = WindowInsets.safeDrawing,
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(AmoledBlack)
+    ) {
+        if (showAmbientBackdrop) {
+            BlurredArtworkBackdrop(
+                song = song,
+                ambientPalette = ambientPalette,
+                enableBlur = themeSpec.enableBlur,
+                scrimAlpha = 0.72f,
+                modifier = Modifier
+                    .matchParentSize()
+                    .hazeSource(hazeState)
+            )
+        }
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             Row(
                 modifier = Modifier
@@ -224,45 +268,65 @@ fun LyricsScreen(
         },
         bottomBar = {
             if (song != null) {
-                Surface(color = SurfaceDark) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
-                            .padding(horizontal = 24.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(onClick = viewModel::skipPrevious) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_skip_previous),
-                                contentDescription = "Sebelumnya",
-                                tint = Color.White
-                            )
-                        }
-                        IconButton(onClick = viewModel::togglePlayPause) {
-                            if (playbackState.isPlaying) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_pause),
-                                    contentDescription = "Jeda",
-                                    tint = AccentCoral,
-                                    modifier = Modifier.size(32.dp)
+                when {
+                    themeSpec.isLiquidGlass -> {
+                        val pillShape = RoundedCornerShape(24.dp)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                FloatingBarGlassBackground(
+                                    hazeState = hazeState,
+                                    shape = pillShape,
+                                    pureBlack = themeSpec.trueOledBlack,
+                                    modifier = Modifier.matchParentSize()
                                 )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Default.PlayArrow,
-                                    contentDescription = "Putar",
-                                    tint = AccentCoral,
-                                    modifier = Modifier.size(34.dp)
+                                LyricsTransportBarRow(
+                                    isPlaying = playbackState.isPlaying,
+                                    onSkipPrevious = viewModel::skipPrevious,
+                                    onTogglePlayPause = viewModel::togglePlayPause,
+                                    onSkipNext = viewModel::skipNext,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 24.dp, vertical = 10.dp)
                                 )
                             }
                         }
-                        IconButton(onClick = viewModel::skipNext) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_skip_next),
-                                contentDescription = "Berikutnya",
-                                tint = Color.White
+                    }
+                    themeSpec.trueOledBlack -> {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            HorizontalDivider(thickness = 1.dp, color = DividerSubtle)
+                            Surface(color = AmoledBlack) {
+                                LyricsTransportBarRow(
+                                    isPlaying = playbackState.isPlaying,
+                                    onSkipPrevious = viewModel::skipPrevious,
+                                    onTogglePlayPause = viewModel::togglePlayPause,
+                                    onSkipNext = viewModel::skipNext,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .navigationBarsPadding()
+                                        .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                                        .padding(horizontal = 24.dp, vertical = 10.dp)
+                                )
+                            }
+                        }
+                    }
+                    else -> {
+                        Surface(color = SurfaceDark) {
+                            LyricsTransportBarRow(
+                                isPlaying = playbackState.isPlaying,
+                                onSkipPrevious = viewModel::skipPrevious,
+                                onTogglePlayPause = viewModel::togglePlayPause,
+                                onSkipNext = viewModel::skipNext,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .navigationBarsPadding()
+                                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                                    .padding(horizontal = 24.dp, vertical = 10.dp)
                             )
                         }
                     }
@@ -270,10 +334,18 @@ fun LyricsScreen(
             }
         }
     ) { innerPadding ->
+        val useFloatingBottom = themeSpec.isLiquidGlass && song != null
+        val contentBottomPad = if (useFloatingBottom) innerPadding.calculateBottomPadding() else 0.dp
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                .padding(
+                    top = innerPadding.calculateTopPadding(),
+                    start = innerPadding.calculateStartPadding(layoutDirection),
+                    end = innerPadding.calculateEndPadding(layoutDirection),
+                    bottom = if (useFloatingBottom) 0.dp else innerPadding.calculateBottomPadding()
+                )
+                .then(if (useFloatingBottom) Modifier.hazeSource(hazeState) else Modifier)
         ) {
             when (val state = lyricsState) {
                 is LyricsUiState.Idle -> {
@@ -500,18 +572,27 @@ fun LyricsScreen(
                                 }
                             }
 
-                            LaunchedEffect(activeIndex) {
+                            LaunchedEffect(activeIndex, themeSpec.enableAnimations) {
                                 val sinceDrag = System.currentTimeMillis() - lastUserDragMs
                                 if (activeIndex >= 0 && !listState.isScrollInProgress && sinceDrag > 2_500L) {
                                     val target = (activeIndex - 3).coerceAtLeast(0)
-                                    listState.animateScrollToItem(target)
+                                    if (themeSpec.enableAnimations) {
+                                        listState.animateScrollToItem(target)
+                                    } else {
+                                        listState.scrollToItem(target)
+                                    }
                                 }
                             }
 
                             LazyColumn(
                                 state = listState,
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+                                contentPadding = PaddingValues(
+                                    start = 20.dp,
+                                    top = 16.dp,
+                                    end = 20.dp,
+                                    bottom = 16.dp + contentBottomPad
+                                ),
                                 verticalArrangement = Arrangement.spacedBy(16.dp)
                             ) {
                                 itemsIndexed(
@@ -520,12 +601,16 @@ fun LyricsScreen(
                                 ) { idx, line ->
                                     val isActive = idx == activeIndex
                                     val isPast = activeIndex >= 0 && idx < activeIndex
+                                    val distanceFromActive = if (activeIndex >= 0) abs(idx - activeIndex) else 0
                                     EnhancedLyricLineView(
                                         line = line,
                                         hasJapanese = hasJapanese,
                                         prefs = displayPrefs,
                                         isActive = isActive,
                                         isPast = isPast,
+                                        distanceFromActive = distanceFromActive,
+                                        enableAnimations = themeSpec.enableAnimations,
+                                        enableBlur = themeSpec.enableBlur,
                                         onLineClick = {
                                             viewModel.seekTo((line.timestampMs - offsetMs).coerceAtLeast(0L))
                                         },
@@ -545,7 +630,12 @@ fun LyricsScreen(
                             }
                             LazyColumn(
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 18.dp),
+                                contentPadding = PaddingValues(
+                                    start = 24.dp,
+                                    top = 18.dp,
+                                    end = 24.dp,
+                                    bottom = 18.dp + contentBottomPad
+                                ),
                                 verticalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
                                 itemsIndexed(
@@ -558,6 +648,9 @@ fun LyricsScreen(
                                         prefs = displayPrefs,
                                         isActive = true,
                                         isPast = false,
+                                        distanceFromActive = 0,
+                                        enableAnimations = false,
+                                        enableBlur = false,
                                         onLineClick = null,
                                         onKanjiClick = { seg -> editingKanjiSegment = seg }
                                     )
@@ -568,6 +661,7 @@ fun LyricsScreen(
                 }
             }
         }
+    }
     }
 }
 
@@ -656,21 +750,55 @@ private fun EnhancedLyricLineView(
     prefs: LyricsDisplayPrefs,
     isActive: Boolean,
     isPast: Boolean,
+    distanceFromActive: Int = 0,
+    enableAnimations: Boolean = true,
+    enableBlur: Boolean = false,
     onLineClick: (() -> Unit)?,
     onKanjiClick: (RubySegment) -> Unit
 ) {
+    val popInScale = remember { Animatable(1f) }
+    LaunchedEffect(isActive, enableAnimations) {
+        if (isActive && enableAnimations) {
+            popInScale.snapTo(0.96f)
+            popInScale.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessLow
+                )
+            )
+        } else {
+            popInScale.snapTo(1f)
+        }
+    }
+
     val mainColor = when {
         isActive -> Color.White
-        isPast -> TextSecondary.copy(alpha = 0.55f)
-        else -> TextSecondary
+        isPast -> TextSecondary.copy(alpha = 0.38f)
+        else -> TextSecondary.copy(alpha = 0.48f)
     }
-    val fontSize = if (isActive) 21.sp else 17.sp
-    val lineHeight = if (isActive) 28.sp else 24.sp
-    val fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
+    val fontSize = if (isActive) 23.sp else 17.sp
+    val lineHeight = if (isActive) 30.sp else 24.sp
+    val fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Medium
+    val depthBlurModifier = if (
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        enableBlur &&
+        !isActive &&
+        distanceFromActive >= 2
+    ) {
+        Modifier.blur(1.6.dp)
+    } else {
+        Modifier
+    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = popInScale.value
+                scaleY = popInScale.value
+            }
+            .then(depthBlurModifier)
             .clip(RoundedCornerShape(8.dp))
             .then(if (onLineClick != null) Modifier.clickable(onClick = onLineClick) else Modifier)
             .padding(vertical = 4.dp, horizontal = 4.dp)
@@ -910,4 +1038,51 @@ private fun ManualLyricsSearchDialog(
             TextButton(onClick = onDismiss) { Text("Batal") }
         }
     )
+}
+
+@Composable
+private fun LyricsTransportBarRow(
+    isPlaying: Boolean,
+    onSkipPrevious: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onSkipNext: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = onSkipPrevious) {
+            Icon(
+                painter = painterResource(R.drawable.ic_skip_previous),
+                contentDescription = "Sebelumnya",
+                tint = Color.White
+            )
+        }
+        IconButton(onClick = onTogglePlayPause) {
+            if (isPlaying) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_pause),
+                    contentDescription = "Jeda",
+                    tint = AccentCoral,
+                    modifier = Modifier.size(32.dp)
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = "Putar",
+                    tint = AccentCoral,
+                    modifier = Modifier.size(34.dp)
+                )
+            }
+        }
+        IconButton(onClick = onSkipNext) {
+            Icon(
+                painter = painterResource(R.drawable.ic_skip_next),
+                contentDescription = "Berikutnya",
+                tint = Color.White
+            )
+        }
+    }
 }

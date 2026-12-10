@@ -22,6 +22,8 @@ object MediaItemMapper {
     private const val EXTRA_IS_AUTO_RADIO = "is_auto_radio"
     private const val EXTRA_IS_PRIORITY_NEXT = "is_priority_next"
     private const val EXTRA_QUEUE_ENTRY_ID = "queue_entry_id"
+    private const val EXTRA_LOCAL_URI = "local_uri"
+    private const val EXTRA_SOURCE_TRACK_ID = "source_track_id"
     private const val EXTRA_MUSIC_VIDEO_TYPE = "music_video_type"
     private const val EXTRA_CONTENT_CATEGORY = "content_category"
     private const val EXTRA_COUNTERPART_VIDEO_ID = "counterpart_video_id"
@@ -40,6 +42,8 @@ object MediaItemMapper {
             putBoolean(EXTRA_IS_AUTO_RADIO, song.isAutoRadio)
             putBoolean(EXTRA_IS_PRIORITY_NEXT, song.isPriorityNext)
             putString(EXTRA_QUEUE_ENTRY_ID, entryId)
+            song.resolvedLocalUri()?.let { putString(EXTRA_LOCAL_URI, it) }
+            song.sourceTrackId?.let { putString(EXTRA_SOURCE_TRACK_ID, it) }
             putString(EXTRA_MUSIC_VIDEO_TYPE, song.musicVideoType.name)
             putString(EXTRA_CONTENT_CATEGORY, song.contentCategory.name)
             song.counterpartVideoId?.let { putString(EXTRA_COUNTERPART_VIDEO_ID, it) }
@@ -57,9 +61,10 @@ object MediaItemMapper {
             .setExtras(extras)
             .build()
 
+        val streamOrLocalUri = song.resolvedLocalUri() ?: "$STREAM_SCHEME://$STREAM_HOST/${song.videoId}"
         return MediaItem.Builder()
             .setMediaId(song.videoId)
-            .setUri("$STREAM_SCHEME://$STREAM_HOST/${song.videoId}")
+            .setUri(streamOrLocalUri)
             .setMediaMetadata(metadata)
             .build()
     }
@@ -85,6 +90,10 @@ object MediaItemMapper {
         val contentCategory = extras?.getString(EXTRA_CONTENT_CATEGORY)?.let { raw ->
             runCatching { ContentCategory.valueOf(raw) }.getOrNull()
         } ?: ContentCategory.OFFICIAL_TRACK
+        val itemUri = item.localConfiguration?.uri
+        val restoredLocalUri = extras?.getString(EXTRA_LOCAL_URI)
+            ?: itemUri?.takeIf { it.scheme == "content" || it.scheme == "file" }?.toString()
+        val restoredSourceTrackId = extras?.getString(EXTRA_SOURCE_TRACK_ID)
         return Song(
             videoId = videoId,
             title = meta.title?.toString().orEmpty().ifBlank { "Untitled" },
@@ -99,7 +108,9 @@ object MediaItemMapper {
             contentCategory = contentCategory,
             counterpartVideoId = extras?.getString(EXTRA_COUNTERPART_VIDEO_ID),
             isPriorityNext = extras?.getBoolean(EXTRA_IS_PRIORITY_NEXT, false) ?: false,
-            queueEntryId = extras?.getString(EXTRA_QUEUE_ENTRY_ID).orEmpty()
+            queueEntryId = extras?.getString(EXTRA_QUEUE_ENTRY_ID).orEmpty(),
+            localUri = restoredLocalUri,
+            sourceTrackId = restoredSourceTrackId
         )
     }
 }

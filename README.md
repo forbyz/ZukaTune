@@ -1,27 +1,27 @@
-<div align="center">
+﻿<div align="center">
   <img src="app/src/main/res/drawable-nodpi/ic_app_logo.png" width="88" alt="ZukaTune Logo" />
   <h1>ZukaTune</h1>
   <p>YouTube Music &amp; Spotify-connected music player for Android with pure artist queues, YT Music-style autoplay, drag-and-drop queue control, Story Recap, time-synced Furigana/Romaji/Indonesian lyrics, and offline playback.</p>
 
   <p>
-    <img src="https://img.shields.io/badge/Android-v3.0-FF4D6D?style=flat-square&logo=android&logoColor=white" alt="Android v3.0" />
+    <img src="https://img.shields.io/badge/Android-v4.0.1-FF4D6D?style=flat-square&logo=android&logoColor=white" alt="Android v4.0.1" />
     <img src="https://img.shields.io/badge/Kotlin-2.0.21-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin 2.0.21" />
     <img src="https://img.shields.io/badge/UI-Jetpack%20Compose-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
     <img src="https://img.shields.io/badge/Min%20SDK-24%20(Android%207.0)-3DDC84?style=flat-square" alt="Min SDK 24" />
   </p>
 </div>
 
-## Download Android v3.0
+## Download Android v4.0.1
 
 Pick the APK that matches your device architecture (`versionCode = 9`, target SDK 35):
 
 | Variant | Size | Notes | Download |
 |---|---|---|---|
-| `arm64-v8a` | 3.89 MB | Recommended for modern 64-bit Android devices | [Download APK](release/ZukaTune-v3.0-arm64-v8a-release.apk) |
-| `armeabi-v7a` | 3.89 MB | For older 32-bit Android devices | [Download APK](release/ZukaTune-v3.0-armeabi-v7a-release.apk) |
-| `universal` | 3.94 MB | Works across all CPU architectures | [Download APK](release/ZukaTune-v3.0-universal-release.apk) |
+| `arm64-v8a` | 3.97 MB | Recommended for modern 64-bit Android devices | [Download APK](release/ZukaTune-v4.0.1-arm64-v8a-release.apk) |
+| `armeabi-v7a` | 3.97 MB | For older 32-bit Android devices | [Download APK](release/ZukaTune-v4.0.1-armeabi-v7a-release.apk) |
+| `universal` | 4.02 MB | Works across all CPU architectures | [Download APK](release/ZukaTune-v4.0.1-universal-release.apk) |
 
-- SHA-256 checksums: [release/SHA256SUMS-v3.0.txt](release/SHA256SUMS-v3.0.txt)
+- SHA-256 checksums: [release/SHA256SUMS-v4.0.1.txt](release/SHA256SUMS-v4.0.1.txt)
 - Release notes: [release/RELEASE_NOTES.md](release/RELEASE_NOTES.md)
 - Signing note: Release APKs are signed with a dedicated release certificate (`CN=ZukaTune`). If you previously installed a debug-signed build (`<= v2.3.5`), uninstall it first before installing v3.0.
 
@@ -42,7 +42,7 @@ Pick the APK that matches your device architecture (`versionCode = 9`, target SD
 |---|---|
 | `:core` | Shared Kotlin engine: InnerTube client/parsers, `VideoContentClassifier`, `OfficialAudioResolver`, `AccountSourceHierarchy`, `SpotifyAuthClient` / `SpotifyApiClient` / `SpotifyTrackMatcher`, `StreamResolver`, `ChunkedStreamSession`, `RadioQueueEngine`, `JapaneseRomajiEngine`, `LyricsTranslator`, and `NotificationLyricsFormatter`. |
 | `:app` | Android app built with Kotlin, Jetpack Compose, Material 3, Media3 ExoPlayer, Room Database (v5), Coil, and `Reorderable`. |
-| `release/` | Latest release APKs (`v3.0`), SHA-256 checksums, and release notes. |
+| `release/` | Latest release APKs (`v4.0.1`), SHA-256 checksums, and release notes. |
 
 ## Build from Source
 

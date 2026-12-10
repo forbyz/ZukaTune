@@ -1,3 +1,28 @@
+﻿# ZukaTune v4.0.1 - Release Notes (Android)
+
+**Package:** `com.zukatune.app`
+**Version:** `4.0.1` (`versionCode = 11`)
+**Min / Target SDK:** Android 7.0 (API 24) / Android 15 (API 35)
+
+## Yang Baru di v4.0.1
+
+- **Immersive Mode** dengan lirik singkat 1 baris (+ Romaji untuk lagu Jepang + terjemahan) di pemutar.
+- **Tema Liquid Glass** dan preset tema, palet dinamis dari cover art.
+- **Navigasi 3 tab** (Beranda, Playlist, Saya) dan **Menu Lokal** (folder perangkat, playlist lokal, lagu offline).
+- **Sinkronisasi playlist lokal** ke YouTube Music dan Spotify.
+- Putar Otomatis, filter video musik, dan Cache Adaptif.
+
+## Artefak
+
+| File | Ukuran (byte) | SHA-256 |
+|---|---|---|
+| ZukaTune-v4.0.1-arm64-v8a-release.apk | 4165277 | 599e43c075a53638fbf6503d7286120d6ece0c493f41f0afa4f3bfd565285006 |
+| ZukaTune-v4.0.1-armeabi-v7a-release.apk | 4162435 | 42ecb85df02dc438b848a7f55eac6c66d3f71ec64fc7c971c41142a8615ca7af |
+| ZukaTune-v4.0.1-universal-release.apk | 4215350 | 9a40ef1847510e9e155fa94d658d1f666b7effdeda05808de17f67c936c030bb |
+
+Build: `:core:test :app:testDebugUnitTest :app:lintDebug :app:assembleRelease` BUILD SUCCESSFUL. Signed with `CN=ZukaTune` (SHA-256 7f912990...a6f9).
+
+---
 # ZukaTune v3.0 - Release Notes (Android)
 
 **Package:** `com.zukatune.app`
@@ -27,3 +52,4 @@ Checksums: `SHA256SUMS-v3.0.txt`
 | ZukaTune-v3.0-universal-release.apk | 3944958 | 44d808b03449c56074d347351f001ce2ae7162acdcfca90f4bc65172a80661e3 |
 
 > **Catatan Signing:** APK v3.0 ditandatangani menggunakan sertifikat rilis khusus (`CN=ZukaTune, OU=Mobile, O=ZukaTune, L=Jakarta, ST=DKI Jakarta, C=ID`, SHA-256: `7f912990529c1d29c9e17ea75cddba518d2bbad17d43b7ab21e63ba7bf77a6f9`). Jika sebelumnya terpasang versi bertanda tangan debug, hapus instalasi versi lama terlebih dahulu sebelum menginstal v3.0.
+
